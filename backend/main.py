@@ -9,6 +9,7 @@ from sqlalchemy.orm import sessionmaker
 from alembic import command
 from backend.api.auth import router as auth_router
 from backend.api.routes import router
+from backend.compliance import router as compliance_router
 from backend.database import models  # noqa: F401
 from backend.database.db import make_engine
 from backend.security.auth import LocalAuth
@@ -83,7 +84,9 @@ def create_app(
     )
     application.include_router(auth_router, prefix="/api/v1")
     application.include_router(router, prefix="/api/v1")
+    application.include_router(compliance_router, prefix="/api/v1")
     return application
 
 
 app = create_app()
+
