@@ -65,12 +65,23 @@ Phase 3.1 merged into `main` through PR #4 at `290d436`. Its standard CI passed;
 
 ## Phase 3.1 integration fixes
 
-Work is underway on `phase-3.1-integration-fixes`. It fixes local Docker image ID handling and environment precedence, adds restricted-network dependency cache preparation followed by offline builds, requires complete artifact identity/version/variant checks before production signing, and requires native ABI/AAB validation. It also adds manual workflow dispatch, an explicit passed/failed/skipped summary, reviewable APK/AAB and JSON evidence upload, and administrator-controlled toolchain provisioning with digest and lock-hash checks.
+The follow-up fixes local Docker image ID handling and environment precedence, adds restricted-network dependency cache preparation followed by offline builds, requires complete artifact identity/version/variant checks before production signing, and requires native ABI/AAB validation. It also adds manual workflow dispatch, an explicit passed/failed/skipped summary, reviewable APK/AAB and JSON evidence upload, and administrator-controlled toolchain provisioning with digest and lock-hash checks. PR #5 merged to `main` at `6f1a15e`.
 
-- Pull request #5 is open for review: https://github.com/DEEPANCHAKKARAVARTHIJ/PlayPublish-AI/pull/5.
-
-- Live Android acceptance is blocked in this environment: Docker is unavailable and the approved fixture/toolchain repository variables are not configured. No software was installed and no SDK terms were accepted. The real build is not marked passed.
+- Live Android acceptance remains incomplete: Docker was unavailable and approved fixture/toolchain repository variables were not configured when checked. No software was installed and no SDK terms were accepted. The real build was skipped, not passed.
 
 ## Phase 4 - AI Store Listing and ASO Generator
 
-Phase 4 is on the separate branch `phase-4-ai-store-listing-generator`, based on merged main. It does not make Android build acceptance complete. No OpenAI API key is configured locally, so any local generation tests use explicitly labeled mock mode; a live Animal Sound Safari listing requires an API key and confirmed game information.
+Phase 4 implementation is on `phase-4-ai-store-listing-generator`, rebased onto the reviewed `main` commit `6f1a15e`. It does not make Android build acceptance complete.
+
+- Added game profile persistence and evidence/status facts. The signed-in user can confirm uncertain fields; inferred and unknown values remain visible but are excluded from model context.
+- Added current OpenAI Python SDK Responses structured output with configured model, timeout/retries, server-only API key, confirmed-facts-only prompts, output/evidence sanitization, actual token usage and configurable cost rates. If the provider fails before returning token usage, the ledger records a conservative estimate based on the reserved amount.
+- Added per-generation estimated-cost cap plus conditional database-backed monthly cost reservations, with successful and failed job/usage history. The default `AI_MODE=mock` does not call OpenAI and records $0.
+- Added Alembic migration for profiles, confirmed features, listing drafts/versions/localizations, AI jobs/usage/budget, validation findings and approvals.
+- Added authenticated APIs to inspect/edit profiles, generate/edit listings, retrieve history, approve drafts and export JSON. Approval does not publish.
+- Added functional Store Listings dashboard with fact confirmation, locale selection, editable fields and character counters, ASO/tags, findings, history, approval and export.
+- Added deterministic metadata limit/claim/repetition/trademark checks and official Google Play documentation links in README. Checks do not establish policy compliance.
+- Added an Animal Sound Safari draft example from reviewed source facts at commit `828c8be9b8410633ebe0984d6bf3fe76bd526bf3`; disputed animal count and unknown audience, monetization, language, accessibility and release changes are withheld.
+- Local validation: backend suite `75 passed, 3 skipped`; Ruff and Python compilation passed; frontend production build passed; example metadata character counts were checked. The skips are the unconfigured real Android acceptance, Windows symlink privilege, and CI-only PostgreSQL service.
+- Docker is unavailable and `TEST_POSTGRES_URL` is not configured locally. Docker build/Compose and PostgreSQL integration remain for GitHub Actions. The Android fixture acceptance remains gated by unconfigured approved repository variables.
+- No live AI call was made: no API key was configured. Automated provider tests use an isolated fake client; mock generations cost $0. No publishing request was sent.
+- Phase 4 [PR #6](https://github.com/DEEPANCHAKKARAVARTHIJ/PlayPublish-AI/pull/6) is open and unmerged. At final check, GitHub reported no checks for its commit; Docker/PostgreSQL remote CI results therefore remain unavailable.

@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 from datetime import UTC, datetime
@@ -5,7 +6,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import FileResponse
-from sqlalchemy import func, select, update
+from sqlalchemy import case, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
@@ -18,6 +19,9 @@ from backend.api.schemas import (
     ApprovalDecision,
     BuildStart,
     ExpectedCertificate,
+    GameProfileUpdate,
+    ListingEdit,
+    ListingGenerate,
     SigningProfileApproval,
     SigningProfileCreate,
     WorkflowRead,
@@ -33,18 +37,41 @@ from backend.builds.signing import (
 )
 from backend.database.db import get_db
 from backend.database.models import (
+    AIGenerationJob,
+    AIUsageMonth,
+    AIUsageRecord,
     AnalysisJob,
     AnalysisReport,
     Application,
     Approval,
     BuildArtifact,
     BuildJob,
+    ConfirmedApplicationFeature,
+    GameProfile,
+    ListingValidationFinding,
     RepositoryConnection,
     SigningProfile,
+    StoreListingApproval,
+    StoreListingDraft,
+    StoreListingLocalization,
+    StoreListingVersion,
     WorkflowRun,
 )
 from backend.integrations.github import GitHubError, configured_client, token_is_configured
+from backend.listings import (
+    KNOWN_FACTS,
+    PROMPT_VERSION,
+    ListingContent,
+    confirmed_facts,
+    estimate_generation_cost,
+    generate_openai,
+    mock_listing,
+    month_key,
+    sanitize_listing,
+    validate_listing,
+)
 from backend.orchestrator.mock_workflow import decide_approval, start_mock_workflow
+from backend.security.secrets import redact_secrets
 from backend.settings import settings
 
 router = APIRouter()
@@ -1233,3 +1260,383 @@ def approve_workflow(
         .options(selectinload(WorkflowRun.steps), selectinload(WorkflowRun.approvals))
         .execution_options(populate_existing=True)
     )
+
+
+def _listing_profile_json(profile: GameProfile) -> dict:
+    return {
+        "id": profile.id,
+        "application_id": profile.application_id,
+        "source_commit_sha": profile.source_commit_sha,
+        "analysis_report_id": profile.analysis_report_id,
+        "facts": profile.facts,
+        "updated_at": profile.updated_at.isoformat(),
+    }
+
+
+def _ensure_game_profile(db: Session, application: Application) -> GameProfile:
+    profile = db.scalar(select(GameProfile).where(GameProfile.application_id == application.id))
+    report = db.scalar(
+        select(AnalysisReport)
+        .where(AnalysisReport.application_id == application.id)
+        .order_by(AnalysisReport.created_at.desc())
+    )
+    if profile is not None and profile.analysis_report_id == (report.id if report else None):
+        return profile
+    prior_facts = profile.facts if profile is not None else {}
+    facts: dict[str, dict] = {
+        "application_name": {"value": application.name, "status": "inferred", "evidence": "Workspace name; confirm the public game title.", "source": "application record"},
+        "package_name": {"value": application.package_name, "status": "verified" if application.package_name else "unknown", "evidence": "Stored package identifier from static analysis." if application.package_name else None, "source": "analysis" if application.package_name else None},
+    }
+    source_sha = None
+    report_id = None
+    if report:
+        job = db.get(AnalysisJob, report.job_id)
+        source_sha = report.commit_sha
+        report_id = report.id
+        aliases = {
+            "application_name": "application_name", "application_id": "package_name",
+            "version_name": "version_name", "version_code": "version_code",
+            "compose": "compose", "min_sdk": "min_sdk", "target_sdk": "target_sdk",
+            "permissions": "permissions", "dependencies": "dependencies",
+        }
+        for source_key, dest_key in aliases.items():
+            value = report.summary.get(source_key)
+            if not value:
+                continue
+            raw = value.get("value")
+            verify = value.get("verification_status", "unknown")
+            facts[dest_key] = {
+                "value": None if raw is None else str(raw),
+                "status": "verified" if verify == "verified" else "inferred" if verify == "inferred" else "unknown",
+                "evidence": value.get("evidence"),
+                "source": value.get("source_file"),
+            }
+        if job is not None:
+            facts["analysis_branch"] = {"value": job.branch, "status": "verified", "evidence": "Exact source commit recorded by Android analysis.", "source": "analysis job"}
+    for key in KNOWN_FACTS:
+        facts.setdefault(key, {"value": None, "status": "unknown", "evidence": None, "source": None})
+    for key, prior in prior_facts.items():
+        if key in facts and prior.get("status") == "user_confirmed" and facts[key].get("status") != "verified":
+            facts[key] = {**prior, "status": "inferred", "evidence": "Prior confirmation predates the latest analyzed commit; reconfirm before use."}
+            if profile is not None:
+                old_feature = db.scalar(select(ConfirmedApplicationFeature).where(
+                    ConfirmedApplicationFeature.profile_id == profile.id,
+                    ConfirmedApplicationFeature.feature_key == key,
+                ))
+                if old_feature is not None:
+                    old_feature.status = "inferred"
+                    old_feature.confirmed_by = None
+                    old_feature.confirmed_at = None
+    if profile is None:
+        profile = GameProfile(application_id=application.id, source_commit_sha=source_sha,
+                              analysis_report_id=report_id, facts=facts)
+        db.add(profile)
+    else:
+        profile.source_commit_sha = source_sha
+        profile.analysis_report_id = report_id
+        profile.facts = facts
+    db.flush()
+    return profile
+
+
+def _listing_version_json(version: StoreListingVersion, findings: list[ListingValidationFinding] | None = None) -> dict:
+    return {
+        "id": version.id,
+        "version_number": version.version_number,
+        "locale": version.locale,
+        "content": version.content,
+        "approved": version.approved_at is not None,
+        "approved_by": version.approved_by,
+        "created_at": version.created_at.isoformat(),
+        "findings": [
+            {"severity": finding.severity, "code": finding.code, "message": finding.message, "field_name": finding.field_name}
+            for finding in (findings or [])
+        ],
+    }
+
+
+@router.get("/applications/{application_id}/store-listing/profile")
+def get_store_listing_profile(
+    application_id: str, db: Session = Depends(get_db), _: str = Depends(current_user)
+) -> dict:
+    profile = _ensure_game_profile(db, _application(db, application_id))
+    db.commit()
+    return _listing_profile_json(profile)
+
+
+@router.put("/applications/{application_id}/store-listing/profile")
+def update_store_listing_profile(
+    application_id: str,
+    payload: GameProfileUpdate,
+    db: Session = Depends(get_db),
+    confirmed_by: str = Depends(current_user),
+) -> dict:
+    profile = _ensure_game_profile(db, _application(db, application_id))
+    facts = dict(profile.facts)
+    for key, item in payload.facts.items():
+        if key not in KNOWN_FACTS:
+            raise HTTPException(status_code=422, detail=f"Unsupported game fact: {key}")
+        if item.status == "verified":
+            raise HTTPException(status_code=422, detail="Verified status is assigned only from static evidence")
+        fact = item.model_dump()
+        if fact.get("value") is not None:
+            fact["value"] = redact_secrets(fact["value"], limit=2000)
+        if fact.get("evidence") is not None:
+            fact["evidence"] = redact_secrets(fact["evidence"], limit=1000)
+        fact["source"] = "human confirmation" if item.status == "user_confirmed" else item.source
+        if item.status == "user_confirmed":
+            fact["confirmed_by"] = confirmed_by
+            fact["confirmed_at"] = datetime.now(UTC).isoformat()
+        facts[key] = fact
+        existing = db.scalar(select(ConfirmedApplicationFeature).where(
+            ConfirmedApplicationFeature.profile_id == profile.id,
+            ConfirmedApplicationFeature.feature_key == key,
+        ))
+        if existing is None:
+            existing = ConfirmedApplicationFeature(profile_id=profile.id, feature_key=key)
+            db.add(existing)
+        existing.value = item.value
+        existing.status = item.status
+        existing.evidence = item.evidence
+        existing.confirmed_by = confirmed_by if item.status == "user_confirmed" else None
+        existing.confirmed_at = datetime.now(UTC) if item.status == "user_confirmed" else None
+    profile.facts = facts
+    db.commit()
+    db.refresh(profile)
+    return _listing_profile_json(profile)
+
+
+@router.get("/applications/{application_id}/store-listing")
+def list_store_listings(
+    application_id: str, db: Session = Depends(get_db), _: str = Depends(current_user)
+) -> dict:
+    _application(db, application_id)
+    drafts = list(db.scalars(select(StoreListingDraft).where(
+        StoreListingDraft.application_id == application_id
+    ).order_by(StoreListingDraft.updated_at.desc())))
+    output = []
+    for draft in drafts:
+        versions = list(db.scalars(select(StoreListingVersion).where(
+            StoreListingVersion.draft_id == draft.id
+        ).order_by(StoreListingVersion.version_number.desc())))
+        output.append({"draft_id": draft.id, "source_commit_sha": draft.source_commit_sha,
+                       "model": draft.model, "status": draft.status,
+                       "versions": [_listing_version_json(version, list(db.scalars(select(ListingValidationFinding).where(ListingValidationFinding.version_id == version.id)))) for version in versions]})
+    now_month = month_key()
+    usage = db.get(AIUsageMonth, now_month)
+    return {"drafts": output, "mode": settings.ai_mode,
+            "model": settings.openai_model if settings.ai_mode == "openai" else "mock",
+            "month": now_month, "spent_usd": usage.spent_usd if usage else 0.0,
+            "reserved_usd": usage.reserved_usd if usage else 0.0,
+            "monthly_budget_usd": settings.ai_monthly_budget_usd,
+            "jobs": [
+                {"id": job.id, "status": job.status, "mode": job.mode, "model": job.model,
+                 "input_tokens": job.input_tokens, "output_tokens": job.output_tokens,
+                 "cost_usd": job.cost_usd, "cost_is_estimate": job.cost_is_estimate,
+                 "error": job.error, "created_at": job.created_at.isoformat()}
+                for job in db.scalars(select(AIGenerationJob).where(
+                    AIGenerationJob.application_id == application_id
+                ).order_by(AIGenerationJob.created_at.desc()).limit(20))
+            ]}
+
+
+@router.post("/applications/{application_id}/store-listing/generate", status_code=status.HTTP_201_CREATED)
+def generate_store_listing(
+    application_id: str,
+    payload: ListingGenerate,
+    db: Session = Depends(get_db),
+    _: str = Depends(current_user),
+) -> dict:
+    application = _application(db, application_id)
+    profile = _ensure_game_profile(db, application)
+    facts = confirmed_facts(profile.facts)
+    if not facts.get("application_name"):
+        raise HTTPException(status_code=409, detail="Confirm the game name before generating a listing")
+    mode = settings.ai_mode
+    model = settings.openai_model if mode == "openai" else "mock"
+    month = month_key()
+    reservation = 0.0
+    if mode == "openai":
+        if settings.openai_api_key is None:
+            raise HTTPException(status_code=503, detail="OpenAI mode is selected but OPENAI_API_KEY is not configured")
+        serialized_size = len(json.dumps({"locale": payload.locale, "confirmed_game_facts": facts}, ensure_ascii=False))
+        reservation = estimate_generation_cost(max(1, serialized_size), 3000)
+        if reservation > settings.ai_max_generation_cost_usd:
+            raise HTTPException(status_code=429, detail="Estimated generation cost exceeds the per-generation limit")
+        if db.get(AIUsageMonth, month) is None:
+            db.add(AIUsageMonth(month=month, reserved_usd=0.0, spent_usd=0.0))
+            try:
+                db.commit()
+            except IntegrityError:
+                db.rollback()
+        reserved = db.execute(update(AIUsageMonth).where(
+            AIUsageMonth.month == month,
+            AIUsageMonth.spent_usd + AIUsageMonth.reserved_usd + reservation <= settings.ai_monthly_budget_usd,
+        ).values(reserved_usd=AIUsageMonth.reserved_usd + reservation)).rowcount
+        if not reserved:
+            db.rollback()
+            raise HTTPException(status_code=429, detail="Monthly AI generation budget is exhausted")
+    job = AIGenerationJob(
+        application_id=application.id, profile_id=profile.id,
+        source_commit_sha=profile.source_commit_sha, analysis_report_id=profile.analysis_report_id,
+        model=model, mode=mode, prompt_version=PROMPT_VERSION, status="running",
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    input_tokens = output_tokens = 0
+    provider_invoked = False
+    try:
+        if mode == "openai":
+            provider_invoked = True
+            content, input_tokens, output_tokens = generate_openai(facts, payload.locale)
+        else:
+            content = mock_listing(profile.facts)
+            input_tokens = output_tokens = 0
+        content = sanitize_listing(content)
+        findings = validate_listing(content, profile.facts)
+        draft = db.scalar(select(StoreListingDraft).where(
+            StoreListingDraft.application_id == application.id
+        ).order_by(StoreListingDraft.updated_at.desc()))
+        if draft is None:
+            draft = StoreListingDraft(
+                application_id=application.id, profile_id=profile.id,
+                source_commit_sha=profile.source_commit_sha,
+                analysis_report_id=profile.analysis_report_id, model=model,
+                prompt_version=PROMPT_VERSION, status="draft",
+            )
+            db.add(draft)
+            db.flush()
+        previous = db.scalar(select(func.max(StoreListingVersion.version_number)).where(StoreListingVersion.draft_id == draft.id)) or 0
+        version = StoreListingVersion(
+            draft_id=draft.id, job_id=job.id, version_number=previous + 1,
+            locale=payload.locale, content=content.model_dump(),
+        )
+        db.add(version)
+        db.flush()
+        for finding in findings:
+            db.add(ListingValidationFinding(version_id=version.id, **finding))
+        db.add(StoreListingLocalization(version_id=version.id, locale=payload.locale,
+                                        content=content.model_dump(), status="draft"))
+        cost = estimate_generation_cost(input_tokens, output_tokens) if mode == "openai" else 0.0
+        if cost > settings.ai_max_generation_cost_usd:
+            raise RuntimeError("Actual generation cost exceeded configured per-generation limit")
+        job.status, job.input_tokens, job.output_tokens = "completed", input_tokens, output_tokens
+        job.cost_usd, job.cost_is_estimate, job.completed_at = cost, False, datetime.now(UTC)
+        if mode == "openai":
+            usage_month = db.get(AIUsageMonth, month)
+            usage_month.reserved_usd = max(0.0, usage_month.reserved_usd - reservation)
+            usage_month.spent_usd += cost
+        db.add(AIUsageRecord(job_id=job.id, month=month, model=model, input_tokens=input_tokens,
+                             output_tokens=output_tokens, cost_usd=cost, mode=mode,
+                             cost_is_estimate=False))
+        db.commit()
+        db.refresh(version)
+        persisted_findings = list(db.scalars(select(ListingValidationFinding).where(ListingValidationFinding.version_id == version.id)))
+        return {"job": {"id": job.id, "status": job.status, "mode": job.mode,
+                         "model": job.model, "input_tokens": job.input_tokens,
+                         "output_tokens": job.output_tokens, "cost_usd": job.cost_usd,
+                         "cost_is_estimate": job.cost_is_estimate,
+                         "error": job.error, "created_at": job.created_at.isoformat()},
+                "draft_id": draft.id, "version": _listing_version_json(version, persisted_findings)}
+    except Exception as exc:
+        db.rollback()
+        failed = db.get(AIGenerationJob, job.id)
+        if failed:
+            failed.status = "failed"
+            failed.error = "Generation failed; check AI configuration and retry."
+            failed.completed_at = datetime.now(UTC)
+            failed.input_tokens, failed.output_tokens = input_tokens, output_tokens
+            failed.cost_usd = (
+                estimate_generation_cost(input_tokens, output_tokens)
+                if input_tokens or output_tokens
+                else reservation if provider_invoked else 0.0
+            )
+            failed.cost_is_estimate = provider_invoked and not (input_tokens or output_tokens)
+            db.add(AIUsageRecord(job_id=job.id, month=month, model=model,
+                                 input_tokens=input_tokens, output_tokens=output_tokens,
+                                 cost_usd=failed.cost_usd, mode=mode,
+                                 cost_is_estimate=failed.cost_is_estimate))
+            db.commit()
+        if mode == "openai" and reservation:
+            db.execute(update(AIUsageMonth).where(AIUsageMonth.month == month).values(
+                reserved_usd=case(
+                    (AIUsageMonth.reserved_usd < reservation, 0.0),
+                    else_=AIUsageMonth.reserved_usd - reservation,
+                ),
+                spent_usd=AIUsageMonth.spent_usd + (failed.cost_usd if failed else 0.0),
+            ))
+            db.commit()
+        if isinstance(exc, HTTPException):
+            raise
+        raise HTTPException(status_code=502, detail="Listing generation failed; no listing was published") from exc
+
+
+@router.put("/applications/{application_id}/store-listing/versions/{version_id}")
+def edit_store_listing(
+    application_id: str, version_id: str, payload: ListingEdit,
+    db: Session = Depends(get_db), _: str = Depends(current_user),
+) -> dict:
+    version = db.scalar(select(StoreListingVersion).join(StoreListingDraft).where(
+        StoreListingVersion.id == version_id, StoreListingDraft.application_id == application_id
+    ))
+    if version is None:
+        raise HTTPException(status_code=404, detail="Listing version not found")
+    if version.approved_at is not None:
+        raise HTTPException(status_code=409, detail="Approved versions are immutable; create a new draft version")
+    content = sanitize_listing(ListingContent.model_validate(payload.model_dump()))
+    profile = db.get(GameProfile, db.get(StoreListingDraft, version.draft_id).profile_id)
+    version.content = content.model_dump()
+    db.query(ListingValidationFinding).filter_by(version_id=version.id).delete()
+    findings = validate_listing(content, profile.facts)
+    for finding in findings:
+        db.add(ListingValidationFinding(version_id=version.id, **finding))
+    localization = db.scalar(select(StoreListingLocalization).where(StoreListingLocalization.version_id == version.id))
+    if localization:
+        localization.content, localization.status = content.model_dump(), "draft"
+    db.commit()
+    return _listing_version_json(version, list(db.scalars(select(ListingValidationFinding).where(ListingValidationFinding.version_id == version.id))))
+
+
+@router.post("/applications/{application_id}/store-listing/versions/{version_id}/approve")
+def approve_store_listing(
+    application_id: str, version_id: str,
+    db: Session = Depends(get_db), approved_by: str = Depends(current_user),
+) -> dict:
+    version = db.scalar(select(StoreListingVersion).join(StoreListingDraft).where(
+        StoreListingVersion.id == version_id, StoreListingDraft.application_id == application_id
+    ))
+    if version is None:
+        raise HTTPException(status_code=404, detail="Listing version not found")
+    if version.approved_at is not None:
+        raise HTTPException(status_code=409, detail="Listing version is already approved")
+    blockers = db.scalar(select(func.count()).select_from(ListingValidationFinding).where(
+        ListingValidationFinding.version_id == version.id, ListingValidationFinding.severity == "error"
+    )) or 0
+    if blockers:
+        raise HTTPException(status_code=409, detail="Resolve validation errors before approval")
+    now = datetime.now(UTC)
+    changed = db.execute(update(StoreListingVersion).where(
+        StoreListingVersion.id == version.id, StoreListingVersion.approved_at.is_(None)
+    ).values(approved_at=now, approved_by=approved_by)).rowcount
+    if changed != 1:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Listing version was approved concurrently")
+    db.add(StoreListingApproval(version_id=version.id, approved_by=approved_by, approved_at=now))
+    db.commit()
+    return _listing_version_json(version)
+
+
+@router.get("/applications/{application_id}/store-listing/versions/{version_id}/export")
+def export_store_listing(
+    application_id: str, version_id: str,
+    db: Session = Depends(get_db), _: str = Depends(current_user),
+) -> dict:
+    version = db.scalar(select(StoreListingVersion).join(StoreListingDraft).where(
+        StoreListingVersion.id == version_id, StoreListingDraft.application_id == application_id
+    ))
+    if version is None:
+        raise HTTPException(status_code=404, detail="Listing version not found")
+    return {"application_id": application_id, "source_commit_sha": db.get(StoreListingDraft, version.draft_id).source_commit_sha,
+            "version": _listing_version_json(version, list(db.scalars(select(ListingValidationFinding).where(ListingValidationFinding.version_id == version.id)))),
+            "published": False}

@@ -1,6 +1,6 @@
 # PlayPublish AI
 
-Local-first workspace for preparing Android game releases for Google Play. Phases 1, 1.1, 2, 3 and 3.1 are merged to `main`; Phase 3.1 merged through PR #4 at `290d436`. Its standard CI passed, but the real Android integration job was skipped. No real APK/AAB has yet been built through the application. The application does not install system software, accept SDK licenses, or publish to Google Play.
+Local-first workspace for preparing Android game releases for Google Play. Phases 1 through 3.1 are merged to `main`; Phase 3.1 integration fixes merged through PR #5 at `6f1a15e`. The real Android integration job was skipped, so no real APK/AAB has yet been built through the application. Phase 4 provides evidence-backed editable listing drafts and does not publish to Google Play.
 
 ## Requirements
 
@@ -62,6 +62,16 @@ Dashboard: `http://127.0.0.1:8080`. API: `http://127.0.0.1:8000`. Published port
 
 The authenticated API exposes repository validation/metadata/branches/commits and analysis start/status/history/report/retry endpoints under `/api/v1/applications/{application_id}`. The exact analyzed SHA is stored with the report.
 
+## Store listing drafts
+
+The application workspace includes a **Store listings** page. It builds a game profile from the latest static analysis and lets the signed-in user review and confirm facts. Only verified or explicitly user-confirmed facts are sent to the model. Inferred and unknown facts are displayed but withheld. The model receives a compact allowlisted JSON summary; repository source, repository URLs, GitHub tokens, signing information, and other credentials are excluded.
+
+`AI_MODE=mock` is the default and makes no provider calls. For live generation, set `AI_MODE=openai`, `OPENAI_API_KEY`, and `OPENAI_MODEL` in an untracked `.env`. The API key remains backend-only. Configure timeouts/retries with `AI_TIMEOUT_SECONDS` and `AI_MAX_RETRIES`. `AI_MAX_GENERATION_COST_USD` and `AI_MONTHLY_BUDGET_USD` enforce a per-generation estimate and atomic monthly reservation. Token counts and usage costs are persisted. If a provider request fails without returning usage, the reserved amount is conservatively counted as estimated spend. Input/output price-per-million settings are configurable (`AI_INPUT_PRICE_PER_MILLION_USD`, `AI_OUTPUT_PRICE_PER_MILLION_USD`) and must be kept current with the selected model's provider price sheet. Mock runs show zero usage and cost.
+
+Generated text remains editable. Deterministic checks flag field limits, unsupported claims, promotional language, repetition, possible trademarks, category mismatches, more than five tags, and unknown profile details. Approval records identify the authenticated local user; export returns JSON only. Approval does not publish or guarantee Google Play policy acceptance. Current metadata limits are title 30, short description 80, and full description 4,000 characters. See [Google Play metadata setup](https://support.google.com/googleplay/android-developer/answer/9859152), [metadata policy](https://support.google.com/googleplay/android-developer/answer/9898842), and [category and tag guidance](https://support.google.com/googleplay/android-developer/answer/9859673).
+
+An evidence-bounded Animal Sound Safari draft is included at [docs/examples/animal-sound-safari-listing-draft.json](docs/examples/animal-sound-safari-listing-draft.json). It uses reviewed app name, package, and gameplay facts; unresolved or conflicting details remain explicitly unknown.
+
 The GitHub client sends requests only to the fixed `api.github.com` host, disables redirects, validates repository paths and refs, applies timeouts and bounded retries, and rejects repositories above the configured limit (`MAX_REPOSITORY_SIZE_MB`, default 250). Static acquisition reads bounded text files into a temporary workspace that is cleaned automatically. Gradle Groovy/Kotlin DSL, manifests/resources, version catalogs, Kotlin/Java and multi-module layouts are inspected without executing repository code. Symlinks, traversal paths, binaries, scripts, hooks, and Gradle are not executed. Missing or unresolved values are marked unknown. Findings retain a source path, evidence, confidence, verification status, and recommendation.
 
 Static analysis cannot prove runtime behavior, complete data collection, SDK provider practices, or legal compliance. Inferred and unknown findings require human review before Play Console declarations.
@@ -88,4 +98,4 @@ The real Android build acceptance job can be run manually with GitHub Actions `w
 - Local API and Vite defaults bind to loopback. Compose host ports also bind to loopback.
 - The existing mock publishing workflow does not upload or publish anything. Production submission and legal/uncertain declarations require human review.
 
-See [DEVELOPMENT_PLAN.md](DEVELOPMENT_PLAN.md) for phase scope and [PROGRESS.md](PROGRESS.md) for merged phase status and Phase 3.1 validation limits.
+See [DEVELOPMENT_PLAN.md](DEVELOPMENT_PLAN.md) for phase scope and [PROGRESS.md](PROGRESS.md) for merged phase status and build acceptance limits.

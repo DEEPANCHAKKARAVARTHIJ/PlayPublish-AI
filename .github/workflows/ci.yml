@@ -8,7 +8,7 @@ on:
         type: boolean
         default: true
   push:
-    branches: [main, phase-1.1-foundation-hardening, phase-2-github-android-analyzer, phase-3-android-build-engine, phase-3.1-build-validation-hardening]
+    branches: [main, phase-1.1-foundation-hardening, phase-2-github-android-analyzer, phase-3-android-build-engine, phase-3.1-build-validation-hardening, phase-4-ai-store-listing-generator]
   pull_request:
     branches: [main]
 jobs:

@@ -1,0 +1,81 @@
+{
+  "status": "editable_draft_not_published",
+  "mode": "evidence_backed_example",
+  "source_commit_sha": "828c8be9b8410633ebe0984d6bf3fe76bd526bf3",
+  "application_id": "com.prem.animalsoundsafari",
+  "locale": "en-US",
+  "confirmed_facts_used": [
+    {
+      "fact": "application_name",
+      "value": "Animal Sound Safari",
+      "source": "app/src/main/res/values/strings.xml",
+      "status": "verified"
+    },
+    {
+      "fact": "package_name",
+      "value": "com.prem.animalsoundsafari",
+      "source": "app/build.gradle.kts",
+      "status": "verified"
+    },
+    {
+      "fact": "gameplay_mechanics",
+      "value": "Listen to animal sounds, answer a matching quiz, explore animal flashcards, follow an expedition map, collect stickers, and choose among easy, medium, and hard difficulty.",
+      "source": "GameViewModel.kt, screen implementations, and GAME_DESIGN.md",
+      "status": "verified_by_source_review"
+    }
+  ],
+  "withheld_unknowns": [
+    "animal count (source documents disagree)",
+    "target audience and age range",
+    "supported listing languages",
+    "advertising and in-app purchase behavior",
+    "accessibility support",
+    "release-specific changes"
+  ],
+  "listing": {
+    "title": "Animal Sound Safari",
+    "short_description": "Listen to animal sounds, explore animal cards, and play a matching quiz.",
+    "full_description": "Listen to an animal sound and choose the animal it belongs to. Switch to Explore to view animal flashcards. Follow the expedition map and collect stickers in the sticker album. Choose from three difficulty levels as you play. Animal Sound Safari brings its quiz and exploration activities together in one animal-themed game.",
+    "recommended_category": {
+      "value": "Game: Educational",
+      "status": "inferred_suggestion_needs_owner_review",
+      "reason": "Suggested from the quiz and exploration mechanics; Play Console category selection is not verified."
+    },
+    "aso_keywords": ["animal sounds", "animal quiz", "animal flashcards", "sound matching", "animal learning"],
+    "google_play_tags": ["Educational", "Animals", "Quiz"],
+    "aso_and_tag_status": "suggestions_needs_owner_review",
+    "release_notes": {
+      "value": "Unknown — add only verified changes for the release being prepared.",
+      "status": "unknown"
+    },
+    "feature_highlights": [
+      "Listen to animal sounds and choose a match",
+      "Explore animal flashcards",
+      "Follow an expedition map and collect stickers",
+      "Choose easy, medium, or hard difficulty"
+    ],
+    "screenshot_captions": [
+      "Match an animal to its sound",
+      "Explore animal flashcards",
+      "Visit the expedition map",
+      "Collect stickers in your album"
+    ],
+    "screenshot_caption_status": "suggestions_based_on_confirmed_mechanics_not_checked_against_actual_screenshots",
+    "localization_drafts": {}
+  },
+  "validation": {
+    "title_characters": 19,
+    "title_limit": 30,
+    "short_description_characters": 72,
+    "short_description_limit": 80,
+    "full_description_characters": 324,
+    "full_description_limit": 4000,
+    "policy_review": "not performed; deterministic checks do not guarantee Google Play approval"
+  },
+  "ai_usage": {
+    "provider_calls": 0,
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cost_usd": 0
+  }
+}

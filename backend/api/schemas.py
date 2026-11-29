@@ -146,3 +146,35 @@ class ExpectedCertificate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     certificate_sha256: str = Field(pattern=r"^(?:[0-9A-Fa-f]{2}:?){32}$")
+
+
+class ListingGenerate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    locale: str = Field(default="en-US", pattern=r"^[a-z]{2}(?:-[A-Z]{2})?$", max_length=16)
+
+
+class GameFact(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    value: str | None = Field(default=None, max_length=2000)
+    status: str = Field(pattern=r"^(verified|user_confirmed|inferred|unknown)$")
+    evidence: str | None = Field(default=None, max_length=1000)
+    source: str | None = Field(default=None, max_length=500)
+
+
+class GameProfileUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    facts: dict[str, GameFact] = Field(max_length=80)
+
+
+class ListingEdit(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: str = Field(max_length=200)
+    short_description: str = Field(max_length=300)
+    full_description: str = Field(max_length=6000)
+    category: str = Field(max_length=300)
+    keywords: list[str] = Field(max_length=30)
+    tags: list[str] = Field(max_length=20)
+    release_notes: str = Field(max_length=1000)
+    feature_highlights: list[str] = Field(max_length=20)
+    screenshot_captions: list[str] = Field(max_length=20)
+    localization_draft: dict[str, dict[str, str]] = Field(default_factory=dict)
