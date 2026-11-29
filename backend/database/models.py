@@ -220,6 +220,7 @@ class BuildJob(Base):
     variant: Mapped[str] = mapped_column(String(128), nullable=False)
     build_type: Mapped[str] = mapped_column(String(24), nullable=False)
     sign_release: Mapped[bool] = mapped_column(default=False, nullable=False)
+    signing_profile_id: Mapped[str | None] = mapped_column(ForeignKey("signing_profiles.id"))
     attempt_index: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="queued")
@@ -250,6 +251,29 @@ class BuildArtifact(Base):
     size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
     signed: Mapped[bool] = mapped_column(default=False, nullable=False)
     validation: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class SigningProfile(Base):
+    __tablename__ = "signing_profiles"
+    __table_args__ = (
+        UniqueConstraint("application_id", "name", name="uq_signing_profile_app_name"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    keystore_path: Mapped[str | None] = mapped_column(String(1024))
+    key_alias: Mapped[str] = mapped_column(String(255), nullable=False)
+    store_password_env: Mapped[str] = mapped_column(String(128), nullable=False)
+    key_password_env: Mapped[str] = mapped_column(String(128), nullable=False)
+    certificate_sha256: Mapped[str | None] = mapped_column(String(64))
+    expected_upload_certificate_sha256: Mapped[str | None] = mapped_column(String(64))
+    test_only: Mapped[bool] = mapped_column(default=True, nullable=False)
+    key_generation_approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    key_generation_approved_by: Mapped[str | None] = mapped_column(String(120))
+    production_approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    production_approved_by: Mapped[str | None] = mapped_column(String(120))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 

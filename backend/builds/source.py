@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 from backend.integrations.github import GitHubError
@@ -15,10 +16,14 @@ from backend.settings import settings
 
 
 class BuildSourceError(RuntimeError):
-    category = "repository_acquisition"
+    def __init__(self, message: str, category: str = "repository_acquisition"):
+        super().__init__(message)
+        self.category = category
 
 
-def acquire_repository(owner: str, repository: str, commit_sha: str, token: str | None):
+def acquire_repository(
+    owner: str, repository: str, commit_sha: str, token: str | None, should_stop=None
+):
     """Return a TemporaryDirectory containing an exact commit checkout and clean Git config."""
     if (
         not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", owner)
@@ -71,27 +76,50 @@ def acquire_repository(owner: str, repository: str, commit_sha: str, token: str 
 
         def run(args: list[str], *, timeout: int = 120) -> str:
             try:
-                result = subprocess.run(
-                    [git, *args],
-                    cwd=root,
-                    env=environment,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    timeout=timeout,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    check=False,
+                with tempfile.TemporaryFile(mode="w+b") as output_file:
+                    process = subprocess.Popen(
+                        [git, *args],
+                        cwd=root,
+                        env=environment,
+                        stdin=subprocess.DEVNULL,
+                        stdout=output_file,
+                        stderr=subprocess.STDOUT,
+                    )
+                    started = time.monotonic()
+                    while process.poll() is None:
+                        if should_stop:
+                            reason = should_stop()
+                            if reason:
+                                process.kill()
+                                process.wait(timeout=5)
+                                raise BuildSourceError(
+                                    "Repository acquisition was stopped.", reason
+                                )
+                        if time.monotonic() - started > timeout:
+                            process.kill()
+                            process.wait(timeout=5)
+                            raise BuildSourceError(
+                                "Repository acquisition exceeded its time limit.", "timeout"
+                            )
+                        time.sleep(0.2)
+                    output_file.seek(0)
+                    output = output_file.read(64 * 1024).decode("utf-8", errors="replace")
+            except OSError as exc:
+                raise BuildSourceError("Git could not start.") from exc
+            if process.returncode:
+                output = redact_secrets(output, limit=3000)
+                if re.search(
+                    r"authentication failed|repository not found|could not read",
+                    output,
+                    re.IGNORECASE,
+                ):
+                    raise BuildSourceError(
+                        "GitHub denied repository access; check the configured read-only token."
+                    )
+                raise BuildSourceError(
+                    f"Repository acquisition failed: {output or 'Git returned an error.'}"
                 )
-            except subprocess.TimeoutExpired as exc:
-                raise BuildSourceError("Repository acquisition exceeded its time limit.") from exc
-            if result.returncode:
-                output = redact_secrets(result.stdout, limit=3000)
-                if re.search(r"authentication failed|repository not found|could not read", output, re.IGNORECASE):
-                    raise BuildSourceError("GitHub denied repository access; check the configured read-only token.")
-                raise BuildSourceError(f"Repository acquisition failed: {output or 'Git returned an error.'}")
-            return result.stdout
+            return output
 
         run(["init", "--quiet", f"--template={template.as_posix()}"])
         run(

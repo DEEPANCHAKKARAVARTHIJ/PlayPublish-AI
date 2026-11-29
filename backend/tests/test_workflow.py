@@ -7,7 +7,13 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, inspect, select
 from sqlalchemy.orm import Session
 
-from backend.database.models import Approval, WorkflowEvent
+from backend.database.models import (
+    Approval,
+    BuildArtifact,
+    BuildJob,
+    RepositoryConnection,
+    WorkflowEvent,
+)
 from backend.main import create_app
 
 
@@ -42,6 +48,120 @@ def create_app_record(client, headers, repository_url="https://github.com/exampl
     )
     assert result.status_code == 201, result.text
     return result.json()
+
+
+def test_signing_profile_requires_explicit_approvals_and_never_returns_secret_values(
+    client, headers, monkeypatch
+):
+    monkeypatch.setenv("TEST_STORE_PASS", "not-returned-store-secret")
+    monkeypatch.setenv("TEST_KEY_PASS", "not-returned-key-secret")
+    app_record = create_app_record(client, headers)
+    base = f"/api/v1/applications/{app_record['id']}/signing-profiles"
+    created = client.post(
+        base,
+        headers=headers,
+        json={
+            "name": "Test upload key",
+            "key_alias": "upload",
+            "store_password_env": "TEST_STORE_PASS",
+            "key_password_env": "TEST_KEY_PASS",
+            "test_only": True,
+        },
+    )
+    assert created.status_code == 201, created.text
+    profile = created.json()
+    assert profile["keystore_configured"] is False
+    assert "TEST_STORE_PASS" not in created.text
+    assert "not-returned" not in created.text
+    approval = client.post(
+        f"{base}/{profile['id']}/approve-key-generation",
+        headers=headers,
+        json={"approved": True},
+    )
+    assert approval.status_code == 200
+    assert approval.json()["key_generation_approved"] is True
+    assert approval.json()["production_approved"] is False
+    monkeypatch.setattr(
+        "backend.api.routes.generate_keystore",
+        lambda path, alias, store_ref, key_ref: path.write_bytes(b"test key material") and "a" * 64,
+    )
+    generated = client.post(f"{base}/{profile['id']}/generate", headers=headers)
+    assert generated.status_code == 200, generated.text
+    assert generated.json()["keystore_configured"] is True
+    assert "not-returned" not in generated.text
+    production = client.post(
+        f"{base}/{profile['id']}/approve-production",
+        headers=headers,
+        json={"approved": True},
+    )
+    assert production.status_code == 409
+
+
+def test_artifact_download_checks_job_application_and_sha256(
+    client, headers, monkeypatch, tmp_path
+):
+    from backend.settings import settings
+
+    app_record = create_app_record(client, headers)
+    other_app = create_app_record(
+        client, headers, repository_url="https://github.com/example/other-game"
+    )
+    monkeypatch.setattr(settings, "build_artifact_dir", str(tmp_path / "artifacts"))
+    artifact_data = b"immutable artifact bytes"
+    digest = hashlib.sha256(artifact_data).hexdigest()
+    relative = f"{app_record['id']}/job-123/{digest}/game.apk"
+    path = tmp_path / "artifacts" / relative
+    path.parent.mkdir(parents=True)
+    path.write_bytes(artifact_data)
+    with Session(client.app.state.session_factory.kw["bind"]) as session:
+        connection = RepositoryConnection(
+            application_id=app_record["id"],
+            owner="example",
+            repository="sample-game",
+            visibility="public",
+            default_branch="main",
+            repository_size_kb=1,
+        )
+        session.add(connection)
+        session.flush()
+        job = BuildJob(
+            id="job-123",
+            application_id=app_record["id"],
+            repository_connection_id=connection.id,
+            branch="main",
+            commit_sha="a" * 40,
+            variant="debug",
+            build_type="apk",
+            status="completed",
+        )
+        session.add(job)
+        session.flush()
+        artifact = BuildArtifact(
+            job_id=job.id,
+            artifact_type="apk",
+            relative_path=relative,
+            sha256=digest,
+            size_bytes=len(artifact_data),
+            signed=False,
+            validation={},
+        )
+        session.add(artifact)
+        session.commit()
+        artifact_id = artifact.id
+
+    url = f"/api/v1/applications/{app_record['id']}/builds/job-123/artifacts/{artifact_id}"
+    response = client.get(url, headers=headers)
+    assert response.status_code == 200
+    assert response.content == artifact_data
+    assert (
+        client.get(
+            f"/api/v1/applications/{other_app['id']}/builds/job-123/artifacts/{artifact_id}",
+            headers=headers,
+        ).status_code
+        == 404
+    )
+    path.write_bytes(b"tampered")
+    assert client.get(url, headers=headers).status_code == 409
 
 
 def test_api_requires_login_and_login_issues_a_valid_bearer_token(client, headers):

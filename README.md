@@ -1,6 +1,6 @@
 # PlayPublish AI
 
-Local-first workspace for preparing Android game releases for Google Play. Phase 1.1 and Phase 2 are merged to `main` (Phase 2 commit `726bd5e`, PR #2). Phase 3 is under development on `phase-3-android-build-engine`; it adds an isolated Android build worker and artifact validation. Builds execute untrusted Gradle scripts only inside the configured, resource-limited Docker worker. The application does not install system software, accept SDK licenses, or publish to Google Play.
+Local-first workspace for preparing Android game releases for Google Play. Phases 1, 1.1, 2 and 3 are merged to `main`; Phase 3 merged at `61fa849` (PR #3). Phase 3.1 hardens artifact storage and build validation on `phase-3.1-build-validation-hardening`. No real APK/AAB has yet been built through the application. The application does not install system software, accept SDK licenses, or publish to Google Play.
 
 ## Requirements
 
@@ -37,9 +37,9 @@ SQLite at `playpublish.db` is the default. For PostgreSQL, set `DATABASE_URL`, f
 
 The API starts a database-backed analysis worker. Queued jobs and reports persist across restarts; a job left in `running` state is requeued during startup. Each repository commit has a bounded three-job retry limit.
 
-Phase 3 also adds a database-backed Android build queue. Configure `BUILD_WORKER_IMAGE` with a trusted, already available Android build image before enqueueing builds. The application never pulls the image. The worker starts with networking disabled, a read-only container root, CPU/memory/process limits, no host mounts or Docker socket inside the container, and a private Gradle cache volume. Gradle receives no GitHub or signing credentials. Dependency downloads therefore require a prewarmed cache unless an administrator explicitly enables `BUILD_WORKER_NETWORK=bridge`. Bridge mode lets untrusted Gradle scripts make outbound requests; only enable it on a host with suitable network egress restrictions.
+Phase 3 also adds a database-backed Android build queue. Configure `BUILD_WORKER_IMAGE` with a trusted, pre-provisioned Android build image and `BUILD_VALIDATOR_IMAGE` with the separate trusted validation image described in [build-worker/README.md](build-worker/README.md). The application does not pull images or install SDK packages. The worker uses disabled networking by default, a read-only container root, CPU/memory/process limits, no host mounts or Docker socket, and a cache scoped to the exact application and commit. Gradle receives no GitHub or signing credentials. For builds requiring downloads, administrators must provision a dedicated deny-by-default Docker network with explicitly allowed artifact endpoints and configure `BUILD_WORKER_NETWORK=restricted:<network-name>`; unrestricted bridge networking is not supported.
 
-Build signing is optional and disabled unless the `PLAYPUBLISH_SIGNING_*` settings are configured. Signing runs in trusted backend code after Gradle exits; the keystore is never mounted into the Gradle container. AAB output gets structural ZIP checks, and bundletool validation runs when the configured worker image provides `bundletool`. Without it, the artifact is explicitly marked as having a validation limitation. Keep signing settings out of source control and do not reuse publishing credentials as local signing configuration.
+Artifact storage uses immutable app/job/checksum paths, download-time SHA-256 verification, a configurable quota and retention cleanup. ZIP structure checks alone are not sufficient validation: final APK/AAB validation requires the independent trusted validator image. Signing profiles are app-specific: import a keystore or explicitly approve generation, configure backend-only password environment references, compare the certificate fingerprint, then separately approve production signing against the expected upload certificate. Test-only keys are always marked ineligible for publishing. The legacy global signing settings are no longer accepted by build requests.
 
 The Docker Compose API image intentionally has no Docker CLI/socket mount, so it can report the build environment but cannot launch build containers. To use builds, run the backend on a trusted host that has Docker installed and can access the pre-provisioned worker image. This keeps the Docker control socket away from the application and repository build process.
 
@@ -79,6 +79,8 @@ npm run build
 
 CI additionally runs a PostgreSQL 16 migration/API integration test, Docker image builds, and Docker Compose startup/dashboard/health/login smoke checks. To run PostgreSQL integration locally, set `TEST_POSTGRES_URL` to a disposable test database. Tests use isolated databases and do not alter the configured application database.
 
+The real Android build acceptance job requires repository variables `ANDROID_FIXTURE_REPOSITORY`, `ANDROID_FIXTURE_COMMIT_SHA`, `ANDROID_TOOLCHAIN_IMAGE`, and `ANDROID_VALIDATOR_BASE`. It builds the worker/validator wrappers from digest-pinned pre-provisioned images and exercises live GitHub acquisition plus actual APK/AAB builds at the selected immutable commit. The job is skipped if those inputs are absent; this repository has not yet recorded a successful real build run.
+
 ## Security and release boundary
 
 - GitHub credentials remain in backend environment configuration; tokens are not stored in database records, API responses, browser storage, logs, or model context.
@@ -86,4 +88,4 @@ CI additionally runs a PostgreSQL 16 migration/API integration test, Docker imag
 - Local API and Vite defaults bind to loopback. Compose host ports also bind to loopback.
 - The existing mock publishing workflow does not upload or publish anything. Production submission and legal/uncertain declarations require human review.
 
-See [DEVELOPMENT_PLAN.md](DEVELOPMENT_PLAN.md) for phase scope and [PROGRESS.md](PROGRESS.md) for merged foundation status, Phase 2 details, and current Phase 3 validation limits.
+See [DEVELOPMENT_PLAN.md](DEVELOPMENT_PLAN.md) for phase scope and [PROGRESS.md](PROGRESS.md) for merged phase status and Phase 3.1 validation limits.

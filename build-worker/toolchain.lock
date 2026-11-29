@@ -1,0 +1,7 @@
+# Versions expected in the privately provisioned, digest-pinned Android toolchain base image.
+# SDK terms and packages must be provisioned by an administrator outside this repository.
+jdk_major=17
+android_platform=35
+build_tools=35.0.0
+bundletool=1.17.2
+worker_uid=10001

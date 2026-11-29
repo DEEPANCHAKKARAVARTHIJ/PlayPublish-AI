@@ -25,7 +25,8 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 | 1 | Architecture, backend foundation, persistence, dashboard shell, local development, workflow model, CI, mock publishing path | Available on `main` |
 | 1.1 | Test isolation, migrations, authentication, atomic workflow transitions, local-only defaults, URL/security hardening, CI validation | Merged to `main` at `c0b8a2e` (PR #1) |
 | 2 | GitHub integration and evidence-backed Android project analysis | Merged to `main` at `726bd5e` (PR #2) |
-| 3 | Isolated Android builds, signing boundary, AAB validation | In progress on `phase-3-android-build-engine` |
+| 3 | Isolated Android builds, signing boundary, AAB validation | Merged to `main` at `61fa849` (PR #3); real build acceptance remains unverified |
+| 3.1 | Build validation, immutable artifact storage, signing profiles and worker hardening | In progress on `phase-3.1-build-validation-hardening` |
 | 4 | Accurate store listing and ASO drafts | Planned |
 | 5 | Emulator capture and real gameplay assets | Planned |
 | 6 | Evidence-backed compliance preparation | Planned |
@@ -79,8 +80,22 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 - [x] Add GitHub GET caching and bounded rate-limit retries; add analysis worker leases, heartbeat, cancellation, and deadlines.
 - [x] Detect host Android build tools, versions, compatibility, resources, and configured Docker worker image without installing software or accepting SDK licenses.
 - [x] Add exact-commit source acquisition and a resource-limited Docker build worker with bounded workspaces, scoped persistent Gradle cache, cancellation/deadlines, log redaction, artifact hashes, and build error categories.
-- [x] Add APK/AAB generation endpoints, explicit release signing request, host-side signing tools, bounded structural artifact validation, optional worker-side bundletool validation, artifact download, and build history.
+- [x] Add APK/AAB generation endpoints, legacy host-side signing boundary, structural artifact checks, artifact download, and build history. Full tool-based validation and app-specific signing profiles were audit gaps and are being addressed in Phase 3.1.
 - [x] Run the backend suite, Ruff, Python compilation, and frontend production build locally.
 - [x] Phase 3 PR CI passed backend tests, Ruff, Docker image builds, PostgreSQL integration, frontend build, and Compose smoke checks.
 - [ ] Verify private repository acquisition with a read-only `GITHUB_TOKEN`; this machine has no configured token.
-- [ ] Run an Android build against a configured Docker image; Docker and a worker image are unavailable on this machine.
+- [ ] Run a real Android build against a configured Docker image; Docker and Android SDK tooling are unavailable on this machine.
+
+## Phase 3.1 acceptance tracking
+
+- [x] Create `phase-3.1-build-validation-hardening` from Phase 3 merge `61fa849`.
+- [x] Store artifacts under immutable application/job/SHA-256 paths, prevent overwrites and symlink traversal, enforce a global storage quota, verify downloads, and clean expired/orphan files.
+- [x] Scope persistent Gradle cache by application and exact commit; enforce worker ownership before terminal state writes; poll cancellation during Git source acquisition; cap worker output before copying to the host.
+- [x] Require an independent, source-free trusted validator container for final APK/AAB validation; validator results cannot declare production readiness.
+- [x] Add a digest-pinned pre-provisioned worker-image wrapper and toolchain health checks without installing SDK packages or accepting licenses.
+- [x] Add app-specific signing profiles, bounded keystore import, a separate authenticated key-generation approval, alias and certificate verification, backend-only secret references, test-only keys, and explicit expected-certificate-bound production approval. Legacy global signing is rejected by build requests.
+- [ ] Verify keystore import, signing, APK/AAB signatures and expected-certificate matching with a disposable key in the real Android fixture build.
+- [ ] Supply approved worker and validator images, run an actual fixture APK and AAB build, and validate source-streaming/cancellation end to end. Docker, SDK and configured images are not available locally.
+- [ ] Run the private Animal Sound Safari build if a read-only repository token and approved build environment are available.
+- [x] Open Phase 3.1 PR #4 for review; do not merge without approval.
+- [x] Standard PR CI passed on commit `3413bc7` (run #30): backend tests, Ruff, Docker image builds, PostgreSQL integration, frontend production build, and Docker Compose smoke checks. The Android fixture integration job was skipped because its required repository variables are not configured; real build/signing acceptance remains open.
