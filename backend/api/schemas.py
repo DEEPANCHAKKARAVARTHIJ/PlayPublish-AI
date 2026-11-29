@@ -120,3 +120,29 @@ class BuildStart(BaseModel):
     variant: str = Field(default="debug", pattern=r"^[A-Za-z][A-Za-z0-9]*$")
     artifact_type: str = Field(default="apk", pattern=r"^(apk|aab)$")
     sign_release: bool = False
+    signing_profile_id: str | None = Field(default=None, pattern=r"^[0-9a-fA-F-]{36}$")
+
+
+class SigningProfileCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=120)
+    key_alias: str = Field(min_length=1, max_length=255, pattern=r"^[A-Za-z0-9_.-]+$")
+    store_password_env: str = Field(pattern=r"^[A-Z][A-Z0-9_]{1,127}$")
+    key_password_env: str = Field(pattern=r"^[A-Z][A-Z0-9_]{1,127}$")
+    test_only: bool = True
+    expected_upload_certificate_sha256: str | None = Field(
+        default=None, pattern=r"^(?:[0-9A-Fa-f]{2}:?){32}$"
+    )
+
+
+class SigningProfileApproval(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    approved: bool
+
+
+class ExpectedCertificate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    certificate_sha256: str = Field(pattern=r"^(?:[0-9A-Fa-f]{2}:?){32}$")

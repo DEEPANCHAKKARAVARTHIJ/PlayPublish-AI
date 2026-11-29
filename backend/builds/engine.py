@@ -18,7 +18,7 @@ from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
-from backend.security.secrets import redact_secrets
+from backend.security.secrets import contains_secret_material, redact_secrets
 from backend.settings import settings
 
 
@@ -44,7 +44,15 @@ def gradle_task(module_path: str, variant: str, artifact_type: str) -> str:
 
 def _docker_environment() -> dict[str, str]:
     env = {"PATH": os.environ.get("PATH", "")}
-    for key in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG"):
+    for key in (
+        "SYSTEMROOT",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+        "DOCKER_HOST",
+        "DOCKER_CONTEXT",
+        "DOCKER_CONFIG",
+    ):
         if os.environ.get(key):
             env[key] = os.environ[key]
     return env
@@ -70,11 +78,66 @@ def _docker(*args: str, timeout: float = 30) -> str:
     except subprocess.TimeoutExpired as exc:
         raise BuildEngineError("timeout", "Docker worker command timed out.") from exc
     except OSError as exc:
-        raise BuildEngineError("environment", "Docker could not start the isolated build worker.") from exc
+        raise BuildEngineError(
+            "environment", "Docker could not start the isolated build worker."
+        ) from exc
     output = redact_secrets(result.stdout, limit=4000)
     if result.returncode:
         raise BuildEngineError("environment", output or "Docker worker operation failed.")
     return output
+
+
+def _run_cancellable(
+    command: list[str],
+    *,
+    timeout: float,
+    env: dict[str, str],
+    should_stop: Callable[[], str | None],
+) -> tuple[int, str]:
+    """Run a trusted host utility with bounded output and cooperative cancellation."""
+    try:
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+        )
+    except OSError as exc:
+        raise BuildEngineError("environment", "A trusted build utility could not start.") from exc
+    output: list[str] = []
+    total = 0
+
+    def drain() -> None:
+        nonlocal total
+        assert process.stdout is not None
+        for line in process.stdout:
+            output.append(line)
+            total += len(line)
+            while output and total > 32_000:
+                total -= len(output.pop(0))
+
+    reader = threading.Thread(target=drain, name="playpublish-tool-output", daemon=True)
+    reader.start()
+    started = time.monotonic()
+    reason = None
+    while process.poll() is None:
+        reason = should_stop()
+        if reason or time.monotonic() - started > timeout:
+            process.kill()
+            process.wait(timeout=5)
+            reader.join(timeout=5)
+            if reason:
+                raise BuildEngineError(
+                    reason, "Build was stopped during trusted artifact processing."
+                )
+            raise BuildEngineError("timeout", "Trusted artifact processing timed out.")
+        time.sleep(0.1)
+    reader.join(timeout=5)
+    return process.returncode or 0, "".join(output)
 
 
 def _image_environment_flags(image: str) -> list[str]:
@@ -85,12 +148,20 @@ def _image_environment_flags(image: str) -> list[str]:
         '{{range .Config.Env}}{{println (index (split . "=") 0)}}{{end}}',
         image,
     )
-    keep = {"PATH", "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "ANDROID_NDK_HOME", "LANG", "LC_ALL", "TZ"}
+    keep = {
+        "PATH",
+        "JAVA_HOME",
+        "ANDROID_HOME",
+        "ANDROID_SDK_ROOT",
+        "ANDROID_NDK_HOME",
+        "LANG",
+        "LC_ALL",
+        "TZ",
+    }
     keys = {
         item.strip()
         for item in raw.splitlines()
-        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", item.strip())
-        and item.strip() not in keep
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", item.strip()) and item.strip() not in keep
     }
     return [f"--env={key}=" for key in sorted(keys)]
 
@@ -124,11 +195,20 @@ def stop_orphaned_builds(job_id: str) -> None:
             )
 
 
-def _safe_tar(proc: subprocess.Popen, root: Path, max_bytes: int) -> None:
+def _safe_tar(
+    proc: subprocess.Popen,
+    root: Path,
+    max_bytes: int,
+    should_stop: Callable[[], str | None] | None = None,
+) -> None:
     total = 0
     file_count = 0
     with tarfile.open(fileobj=proc.stdin, mode="w|") as archive:
         for path in sorted(root.rglob("*")):
+            if should_stop:
+                reason = should_stop()
+                if reason:
+                    raise BuildEngineError(reason, "Build stopped while streaming source files.")
             if ".git-template" in path.parts or path.name == ".gitconfig":
                 continue
             relative = path.relative_to(root).as_posix()
@@ -136,7 +216,20 @@ def _safe_tar(proc: subprocess.Popen, root: Path, max_bytes: int) -> None:
             components = {part.casefold() for part in PurePosixPath(relative).parts}
             if (
                 path.suffix.casefold()
-                in {".jks", ".keystore", ".p12", ".pfx", ".pem", ".key", ".mobileprovision", ".asc", ".gpg", ".der", ".crt", ".cer"}
+                in {
+                    ".jks",
+                    ".keystore",
+                    ".p12",
+                    ".pfx",
+                    ".pem",
+                    ".key",
+                    ".mobileprovision",
+                    ".asc",
+                    ".gpg",
+                    ".der",
+                    ".crt",
+                    ".cer",
+                }
                 or name
                 in {
                     "keystore.properties",
@@ -148,8 +241,10 @@ def _safe_tar(proc: subprocess.Popen, root: Path, max_bytes: int) -> None:
                 }
                 or name == ".env"
                 or name.startswith(".env.")
-                or name.startswith("service-account") and name.endswith(".json")
-                or name.startswith("google-services") and name.endswith(".json")
+                or name.startswith("service-account")
+                and name.endswith(".json")
+                or name.startswith("google-services")
+                and name.endswith(".json")
                 or ".ssh" in components
                 or "credentials" in components
                 or "secrets" in components
@@ -168,7 +263,9 @@ def _safe_tar(proc: subprocess.Popen, root: Path, max_bytes: int) -> None:
             info = path.stat()
             file_count += 1
             if file_count > 100_000:
-                raise BuildEngineError("resource_limit", "Repository source exceeds the build file-count limit.")
+                raise BuildEngineError(
+                    "resource_limit", "Repository source exceeds the build file-count limit."
+                )
             if path.is_dir():
                 item = tarfile.TarInfo(relative + "/")
                 item.type = tarfile.DIRTYPE
@@ -179,18 +276,61 @@ def _safe_tar(proc: subprocess.Popen, root: Path, max_bytes: int) -> None:
                 continue
             total += info.st_size
             if total > max_bytes:
-                raise BuildEngineError("resource_limit", "Repository source exceeds the build workspace limit.")
+                raise BuildEngineError(
+                    "resource_limit", "Repository source exceeds the build workspace limit."
+                )
+            if (
+                path.suffix.casefold()
+                in {
+                    ".gradle",
+                    ".kts",
+                    ".properties",
+                    ".xml",
+                    ".toml",
+                    ".json",
+                    ".yaml",
+                    ".yml",
+                    ".kt",
+                    ".java",
+                    ".sh",
+                    ".py",
+                    ".txt",
+                    ".conf",
+                }
+                and info.st_size <= 2 * 1024 * 1024
+            ):
+                content = path.read_bytes()
+                if b"\0" not in content and contains_secret_material(
+                    content.decode("utf-8", errors="replace")
+                ):
+                    raise BuildEngineError(
+                        "source_secret",
+                        "Repository source contains embedded credential-like values and was not sent to the build worker.",
+                    )
             item = tarfile.TarInfo(relative)
             item.size = info.st_size
             item.mode = 0o755 if info.st_mode & 0o111 else 0o644
             with path.open("rb") as source:
-                archive.addfile(item, source)
+
+                class StopCheckingReader:
+                    def read(self, size: int = -1) -> bytes:
+                        if should_stop:
+                            reason = should_stop()
+                            if reason:
+                                raise BuildEngineError(
+                                    reason, "Build stopped while streaming source files."
+                                )
+                        return source.read(min(size, 1024 * 1024) if size >= 0 else size)
+
+                archive.addfile(item, StopCheckingReader())
     proc.stdin.close()
 
 
 def _artifact_output_paths(root: Path, module_path: str, artifact_type: str) -> list[str]:
     module = module_path.strip(":").replace(":", "/")
-    output_dir = (root / module / "build" / "outputs" / ("bundle" if artifact_type == "aab" else "apk")).resolve()
+    output_dir = (
+        root / module / "build" / "outputs" / ("bundle" if artifact_type == "aab" else "apk")
+    ).resolve()
     output_dir.relative_to(root.resolve())
     if not output_dir.is_dir():
         return []
@@ -225,14 +365,20 @@ def validate_artifact(
             )
             if not all(name in names for name in required):
                 label = "AAB" if artifact_type == "aab" else "APK"
-                raise BuildEngineError("artifact_validation", f"{label} is missing required Android metadata.")
+                raise BuildEngineError(
+                    "artifact_validation", f"{label} is missing required Android metadata."
+                )
             for name in required:
                 member = archive.getinfo(name)
                 if member.file_size > 10 * 1024 * 1024:
-                    raise BuildEngineError("resource_limit", "Android manifest metadata exceeds validation limits.")
+                    raise BuildEngineError(
+                        "resource_limit", "Android manifest metadata exceeds validation limits."
+                    )
                 archive.read(name)
     except (OSError, zipfile.BadZipFile) as exc:
-        raise BuildEngineError("artifact_validation", "Build output is not a valid Android ZIP artifact.") from exc
+        raise BuildEngineError(
+            "artifact_validation", "Build output is not a valid Android ZIP artifact."
+        ) from exc
     if artifact_type == "aab":
         structural = "Android App Bundle metadata and checksums verified"
     else:
@@ -267,7 +413,9 @@ def _validate_aab_in_worker(docker: str, container: str, remote_path: str) -> st
             env=_docker_environment(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise BuildEngineError("artifact_validation", "Bundletool validation timed out or could not start.") from exc
+        raise BuildEngineError(
+            "artifact_validation", "Bundletool validation timed out or could not start."
+        ) from exc
     output = redact_secrets(result.stdout, limit=4000)
     if result.returncode == 0:
         return "passed"
@@ -276,126 +424,12 @@ def _validate_aab_in_worker(docker: str, container: str, remote_path: str) -> st
     raise BuildEngineError("artifact_validation", "Bundletool rejected the Android App Bundle.")
 
 
-def _sign_artifact(path: Path, artifact_type: str) -> None:
-    if not settings.signing_is_configured:
-        raise BuildEngineError("signing", "Release signing settings are not configured.")
-    key_path = Path(settings.signing_keystore_path or "").expanduser().resolve()
-    if not key_path.is_file():
-        raise BuildEngineError("signing", "Configured signing keystore does not exist.")
-    store_password = settings.signing_store_password.get_secret_value()
-    key_password = settings.signing_key_password.get_secret_value()
-    env = {"PATH": os.environ.get("PATH", "")}
-    for key in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP", "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT"):
-        if os.environ.get(key):
-            env[key] = os.environ[key]
-    env["PLAYPUBLISH_STORE_PASSWORD"] = store_password
-    env["PLAYPUBLISH_KEY_PASSWORD"] = key_password
+def _sign_artifact(
+    path: Path, artifact_type: str, profile: dict, should_stop: Callable[[], str | None]
+) -> None:
+    from backend.builds.signing import sign_artifact
 
-    if artifact_type == "aab":
-        jarsigner = shutil.which("jarsigner")
-        if not jarsigner:
-            raise BuildEngineError("signing", "A host JDK with jarsigner is required for AAB signing.")
-        command = [
-            jarsigner,
-            "-keystore",
-            str(key_path),
-            "-storepass:env",
-            "PLAYPUBLISH_STORE_PASSWORD",
-            "-keypass:env",
-            "PLAYPUBLISH_KEY_PASSWORD",
-            "-signedjar",
-            str(path.with_name(path.stem + "-signed.aab")),
-            str(path),
-            settings.signing_key_alias or "",
-        ]
-        output_path = path.with_name(path.stem + "-signed.aab")
-    else:
-        sdk_root = os.environ.get("ANDROID_SDK_ROOT") or os.environ.get("ANDROID_HOME")
-        candidates = (
-            list((Path(sdk_root) / "build-tools").glob("*/apksigner.bat"))
-            + list((Path(sdk_root) / "build-tools").glob("*/apksigner"))
-            if sdk_root
-            else []
-        )
-        apksigner = next((p for p in sorted(candidates, reverse=True) if p.is_file()), None)
-        if not apksigner:
-            raise BuildEngineError("signing", "Android SDK Build Tools with apksigner are required for APK signing.")
-        output_path = path.with_name(path.stem + "-signed.apk")
-        command = [
-            str(apksigner),
-            "sign",
-            "--ks",
-            str(key_path),
-            "--ks-key-alias",
-            settings.signing_key_alias or "",
-            "--ks-pass",
-            "env:PLAYPUBLISH_STORE_PASSWORD",
-            "--key-pass",
-            "env:PLAYPUBLISH_KEY_PASSWORD",
-            "--out",
-            str(output_path),
-            str(path),
-        ]
-    try:
-        result = subprocess.run(
-            command,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            timeout=60,
-            check=False,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=env,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise BuildEngineError("signing", "Trusted host signing tool could not complete.") from exc
-    if result.returncode or not output_path.is_file():
-        # The tool output is intentionally not persisted because it may echo command data.
-        raise BuildEngineError("signing", "Release artifact signing failed; check signing configuration.")
-    if artifact_type == "aab":
-        verify = shutil.which("jarsigner")
-        verified = subprocess.run(
-            [verify, "-verify", "-strict", str(output_path)],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            timeout=60,
-            check=False,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=env,
-        )
-        if verified.returncode:
-            raise BuildEngineError("signing", "Signed App Bundle signature verification failed.")
-    else:
-        verify = shutil.which("apksigner")
-        sdk_root = os.environ.get("ANDROID_SDK_ROOT") or os.environ.get("ANDROID_HOME")
-        candidates = (
-            list((Path(sdk_root) / "build-tools").glob("*/apksigner.bat"))
-            + list((Path(sdk_root) / "build-tools").glob("*/apksigner"))
-            if sdk_root
-            else []
-        )
-        verify = verify or (str(next((p for p in sorted(candidates, reverse=True) if p.is_file()), "")) or None)
-        result = subprocess.run(
-            [verify, "verify", str(output_path)],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            timeout=60,
-            check=False,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=env,
-        ) if verify else None
-        if not result or result.returncode:
-            raise BuildEngineError("signing", "Signed APK signature verification failed.")
-    path.unlink(missing_ok=True)
-    output_path.replace(path)
+    sign_artifact(path, artifact_type, profile, should_stop)
 
 
 def run_isolated_build(
@@ -403,10 +437,12 @@ def run_isolated_build(
     workspace: Path,
     application_id: str,
     job_id: str,
+    commit_sha: str,
     module_path: str,
     variant: str,
     artifact_type: str,
     sign_release: bool,
+    signing_profile: dict | None,
     on_line: Callable[[str], None],
     should_stop: Callable[[], str | None],
 ) -> list[dict]:
@@ -419,7 +455,13 @@ def run_isolated_build(
     if shutil.which("docker") is None:
         raise BuildEngineError("environment", "Docker is unavailable on this build host.")
     task = gradle_task(module_path, variant, artifact_type)
-    volume = "playpublish-gradle-" + application_id.replace("-", "")
+    network = settings.build_worker_network.removeprefix("restricted:")
+    if network == "bridge":
+        raise BuildEngineError(
+            "environment", "Unrestricted Docker bridge networking is not an approved build network."
+        )
+    cache_key = hashlib.sha256(f"{application_id}:{commit_sha}:{image}".encode()).hexdigest()[:32]
+    volume = "playpublish-gradle-" + cache_key
     _docker("volume", "create", volume)
     # Initialize only the Gradle cache volume. It receives no repository, credentials, or host paths.
     _docker(
@@ -457,7 +499,7 @@ def run_isolated_build(
         "--label",
         f"playpublish.job={job_id}",
         "--init",
-        f"--network={settings.build_worker_network}",
+        f"--network={network}",
         "--read-only",
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
@@ -485,6 +527,8 @@ def run_isolated_build(
         worker_script,
     ]
     proc: subprocess.Popen | None = None
+    stored_paths: list[Path] = []
+    completed = False
     try:
         _docker(*create_args)
         docker = shutil.which("docker")
@@ -496,7 +540,7 @@ def run_isolated_build(
             env=_docker_environment(),
             bufsize=0,
         )
-        lines: queue.Queue[str | None] = queue.Queue()
+        lines: queue.Queue[str | None] = queue.Queue(maxsize=1000)
 
         def reader() -> None:
             try:
@@ -522,6 +566,7 @@ def run_isolated_build(
                     proc,
                     workspace,
                     settings.max_build_repository_mb * 1024 * 1024,
+                    should_stop,
                 )
             except (OSError, tarfile.TarError, BuildEngineError, ValueError) as exc:
                 tar_error.append(exc)
@@ -530,7 +575,9 @@ def run_isolated_build(
                 except OSError:
                     pass
 
-        tar_thread = threading.Thread(target=write_source, name=f"build-source-{container}", daemon=True)
+        tar_thread = threading.Thread(
+            target=write_source, name=f"build-source-{container}", daemon=True
+        )
         tar_thread.start()
         stopped_reason = None
         build_ready = False
@@ -549,7 +596,7 @@ def run_isolated_build(
             if build_ready:
                 break
             if tar_error:
-                stopped_reason = "resource_limit"
+                stopped_reason = getattr(tar_error[0], "category", "resource_limit")
             if not stopped_reason:
                 stopped_reason = should_stop()
             if not stopped_reason and time.monotonic() - last_cache_check >= 10:
@@ -590,7 +637,9 @@ def run_isolated_build(
         if stopped_reason == "timeout":
             raise BuildEngineError("timeout", "Build exceeded its execution deadline.")
         if stopped_reason == "resource_limit":
-            raise BuildEngineError("resource_limit", "Gradle dependency cache exceeded its configured size limit.")
+            raise BuildEngineError(
+                "resource_limit", "Gradle dependency cache exceeded its configured size limit."
+            )
         if tar_error:
             raise tar_error[0]
         if not build_ready:
@@ -598,25 +647,64 @@ def run_isolated_build(
             reader_thread.join(timeout=5)
             category = classify_build_error(" ".join(log_tail[-30:]))
             raise BuildEngineError(category, build_error_message(category))
-        copied = subprocess.run(
-            [docker, "cp", f"{container}:{output_directory}", str(output_root / "outputs")],
+        size_check = subprocess.run(
+            [
+                docker,
+                "exec",
+                container,
+                "/bin/sh",
+                "-c",
+                f"du -sb -- {shlex.quote(output_directory)}",
+            ],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            timeout=60,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
             check=False,
             text=True,
             encoding="utf-8",
             errors="replace",
             env=_docker_environment(),
         )
-        if copied.returncode:
-            raise BuildEngineError("artifact_missing", "Build completed, but no artifact output directory was found.")
+        try:
+            output_bytes = int(size_check.stdout.split()[0]) if size_check.returncode == 0 else -1
+        except (IndexError, ValueError):
+            output_bytes = -1
+        output_limit = settings.max_build_artifact_mb * 1024 * 1024
+        if output_bytes < 0 or output_bytes > output_limit:
+            raise BuildEngineError(
+                "resource_limit", "Build output exceeded its pre-copy size limit."
+            )
+        stopped_reason = should_stop()
+        if stopped_reason:
+            raise BuildEngineError(stopped_reason, "Build stopped before artifact copying.")
+        copied_code, _ = _run_cancellable(
+            [docker, "cp", f"{container}:{output_directory}", str(output_root / "outputs")],
+            timeout=60,
+            env=_docker_environment(),
+            should_stop=should_stop,
+        )
+        if copied_code:
+            raise BuildEngineError(
+                "artifact_missing", "Build completed, but no artifact output directory was found."
+            )
+        copied_root = output_root / "outputs"
+        if copied_root.is_symlink() or not copied_root.is_dir():
+            raise BuildEngineError("artifact_validation", "Copied output directory is invalid.")
         candidates = [
-            p for p in (output_root / "outputs").rglob(f"*.{artifact_type}") if p.is_file() and not p.is_symlink()
+            p for p in copied_root.rglob(f"*.{artifact_type}") if p.is_file() and not p.is_symlink()
         ]
+        for candidate in candidates:
+            try:
+                candidate.resolve().relative_to(copied_root.resolve())
+            except ValueError as exc:
+                raise BuildEngineError(
+                    "artifact_validation", "Artifact output escaped the copied workspace."
+                ) from exc
         if not candidates:
-            raise BuildEngineError("artifact_missing", f"Gradle completed without a {artifact_type.upper()} artifact.")
+            raise BuildEngineError(
+                "artifact_missing", f"Gradle completed without a {artifact_type.upper()} artifact."
+            )
         stored = []
         storage_root = Path(settings.build_artifact_dir).expanduser().resolve()
         artifact_root = storage_root / application_id
@@ -627,43 +715,97 @@ def run_isolated_build(
         try:
             artifact_root.relative_to(storage_root)
         except ValueError as exc:
-            raise BuildEngineError("artifact_storage", "Artifact directory escaped configured storage.") from exc
+            raise BuildEngineError(
+                "artifact_storage", "Artifact directory escaped configured storage."
+            ) from exc
         for artifact in candidates:
+            stopped_reason = should_stop()
+            if stopped_reason:
+                raise BuildEngineError(stopped_reason, "Build stopped before artifact validation.")
             if artifact.stat().st_size > settings.max_build_artifact_mb * 1024 * 1024:
-                raise BuildEngineError("resource_limit", "Build artifact exceeds the configured size limit.")
-            bundletool_validation = "not_applicable"
-            if artifact_type == "aab":
-                try:
-                    relative_output = artifact.relative_to(output_root / "outputs").as_posix()
-                except ValueError as exc:
-                    raise BuildEngineError("artifact_validation", "AAB output path escaped its workspace.") from exc
-                remote_path = f"{output_directory}/{relative_output}"
-                bundletool_validation = _validate_aab_in_worker(docker, container, remote_path)
+                raise BuildEngineError(
+                    "resource_limit", "Build artifact exceeds the configured size limit."
+                )
             if sign_release:
-                _sign_artifact(artifact, artifact_type)
-            validation = validate_artifact(
-                artifact, artifact_type, sign_release, bundletool_validation
+                if not signing_profile:
+                    raise BuildEngineError("signing", "An application signing profile is required.")
+                if not signing_profile.get("test_only"):
+                    expected_certificate = signing_profile.get("expected_upload_certificate_sha256")
+                    if (
+                        not signing_profile.get("production_approved_at")
+                        or not expected_certificate
+                    ):
+                        raise BuildEngineError(
+                            "signing",
+                            "Production signing approval or expected certificate is unavailable.",
+                        )
+                    if (
+                        expected_certificate.replace(":", "").lower()
+                        != str(signing_profile.get("certificate_sha256", ""))
+                        .replace(":", "")
+                        .lower()
+                    ):
+                        raise BuildEngineError(
+                            "signing",
+                            "Production signing profile certificate no longer matches approval.",
+                        )
+                stopped_reason = should_stop()
+                if stopped_reason:
+                    raise BuildEngineError(stopped_reason, "Build stopped before signing.")
+                _sign_artifact(artifact, artifact_type, signing_profile, should_stop)
+            # Validation runs in an independent trusted image with only this artifact mounted.
+            from backend.builds.artifacts import store_immutable
+            from backend.builds.validation import validate_with_trusted_tools
+
+            structural = validate_artifact(artifact, artifact_type, False)
+            validation = validate_with_trusted_tools(
+                artifact, artifact_type, should_stop=should_stop
             )
-            digest = hashlib.sha256()
-            with artifact.open("rb") as handle:
-                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                    digest.update(chunk)
-            relative = f"{application_id}/{artifact.name}"
-            destination = (Path(settings.build_artifact_dir).expanduser().resolve() / relative).resolve()
-            destination.relative_to(artifact_root.resolve())
-            if destination.exists():
-                destination = destination.with_name(f"{destination.stem}-{digest.hexdigest()[:12]}{destination.suffix}")
-            shutil.copyfile(artifact, destination)
+            if sign_release and validation.get("signature_status") != "signed":
+                raise BuildEngineError(
+                    "artifact_validation",
+                    "Final artifact is not signed with the selected signing profile.",
+                )
+            expected = validation.get("expected_certificate_sha256")
+            actual = validation.get("certificate_sha256")
+            expected = expected or (signing_profile or {}).get("certificate_sha256")
+            if (
+                expected
+                and actual
+                and expected.replace(":", "").lower() != actual.replace(":", "").lower()
+            ):
+                raise BuildEngineError(
+                    "artifact_validation",
+                    "Final artifact certificate does not match the approved profile.",
+                )
+            validation["structural_checks"] = structural["checks"]
+            if signing_profile and signing_profile.get("test_only"):
+                validation["publishing_eligibility"] = "ineligible"
+                validation["signing_profile"] = "test_only"
+            elif not sign_release:
+                validation["publishing_eligibility"] = "ineligible"
+                validation["signing_profile"] = "not_requested"
+            stopped_reason = should_stop()
+            if stopped_reason:
+                raise BuildEngineError(stopped_reason, "Build stopped before artifact storage.")
+            relative, digest, size = store_immutable(
+                artifact,
+                root=storage_root,
+                application_id=application_id,
+                job_id=job_id,
+                max_total_bytes=settings.max_artifact_storage_mb * 1024 * 1024,
+            )
             stored.append(
                 {
-                    "path": relative if destination.parent == artifact_root else f"{application_id}/{destination.name}",
+                    "path": relative,
                     "artifact_type": artifact_type,
-                    "sha256": digest.hexdigest(),
-                    "size_bytes": destination.stat().st_size,
-                    "signed": sign_release,
+                    "sha256": digest,
+                    "size_bytes": size,
+                    "signed": validation.get("signature_status") == "signed",
                     "validation": validation,
                 }
             )
+            stored_paths.append(storage_root / relative)
         subprocess.run(
             [docker, "kill", container],
             stdin=subprocess.DEVNULL,
@@ -675,6 +817,7 @@ def run_isolated_build(
         )
         proc.wait(timeout=20)
         reader_thread.join(timeout=5)
+        completed = True
         return stored
     finally:
         subprocess.run(
@@ -691,6 +834,9 @@ def run_isolated_build(
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
+        if not completed:
+            for stored_path in stored_paths:
+                stored_path.unlink(missing_ok=True)
         root_tmp.cleanup()
 
 
@@ -702,7 +848,11 @@ def classify_build_error(output: str) -> str:
         return "sdk_license"
     if "could not resolve" in lower or "could not find" in lower or "unknownhostexception" in lower:
         return "dependency_resolution"
-    if "outofmemoryerror" in lower or "java heap space" in lower or "cannot allocate memory" in lower:
+    if (
+        "outofmemoryerror" in lower
+        or "java heap space" in lower
+        or "cannot allocate memory" in lower
+    ):
         return "resource_limit"
     if "no space left on device" in lower or "disk quota exceeded" in lower:
         return "resource_limit"

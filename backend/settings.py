@@ -14,43 +14,58 @@ class Settings(BaseSettings):
     max_repository_size_mb: int = Field(default=250, gt=0, le=2048)
     max_analysis_files: int = Field(default=2500, gt=0, le=10000)
     max_analysis_bytes: int = Field(default=20971520, gt=0, le=104857600)
-    analysis_timeout_seconds: int = Field(default=600, gt=30, le=3600, validation_alias="ANALYSIS_TIMEOUT_SECONDS")
+    analysis_timeout_seconds: int = Field(
+        default=600, gt=30, le=3600, validation_alias="ANALYSIS_TIMEOUT_SECONDS"
+    )
     build_worker_image: str | None = Field(
         default=None,
-        pattern=r"^(?:[A-Za-z0-9][A-Za-z0-9._:/@-]{0,255})?$",
+        pattern=r"^(?:(?:[A-Za-z0-9][A-Za-z0-9._:/-]{0,180}@sha256:[0-9a-f]{64})|sha256:[0-9a-f]{64})?$",
         validation_alias="BUILD_WORKER_IMAGE",
     )
     build_worker_network: str = Field(
-        default="none", pattern=r"^(none|bridge)$", validation_alias="BUILD_WORKER_NETWORK"
+        default="none",
+        pattern=r"^(none|restricted:[A-Za-z0-9_.-]{1,60})$",
+        validation_alias="BUILD_WORKER_NETWORK",
     )
-    build_worker_memory_mb: int = Field(default=4096, gt=512, le=32768, validation_alias="BUILD_WORKER_MEMORY_MB")
+    build_validator_image: str | None = Field(
+        default=None,
+        pattern=r"^(?:(?:[A-Za-z0-9][A-Za-z0-9._:/-]{0,180}@sha256:[0-9a-f]{64})|sha256:[0-9a-f]{64})?$",
+        validation_alias="BUILD_VALIDATOR_IMAGE",
+    )
+    build_worker_memory_mb: int = Field(
+        default=4096, gt=512, le=32768, validation_alias="BUILD_WORKER_MEMORY_MB"
+    )
     build_worker_cpus: float = Field(default=2.0, gt=0, le=32, validation_alias="BUILD_WORKER_CPUS")
-    build_timeout_seconds: int = Field(default=1800, gt=30, le=14400, validation_alias="BUILD_TIMEOUT_SECONDS")
-    max_build_repository_mb: int = Field(default=500, gt=0, le=4096, validation_alias="MAX_BUILD_REPOSITORY_MB")
-    max_build_artifact_mb: int = Field(default=1024, gt=0, le=4096, validation_alias="MAX_BUILD_ARTIFACT_MB")
-    max_build_cache_mb: int = Field(default=2048, gt=128, le=16384, validation_alias="MAX_BUILD_CACHE_MB")
-    build_artifact_dir: str = Field(default="artifacts/builds", validation_alias="BUILD_ARTIFACT_DIR")
-    signing_keystore_path: str | None = Field(default=None, validation_alias="PLAYPUBLISH_SIGNING_KEYSTORE")
-    signing_key_alias: str | None = Field(default=None, validation_alias="PLAYPUBLISH_SIGNING_KEY_ALIAS")
-    signing_store_password: SecretStr | None = Field(default=None, validation_alias="PLAYPUBLISH_SIGNING_STORE_PASSWORD")
-    signing_key_password: SecretStr | None = Field(default=None, validation_alias="PLAYPUBLISH_SIGNING_KEY_PASSWORD")
+    build_timeout_seconds: int = Field(
+        default=1800, gt=30, le=14400, validation_alias="BUILD_TIMEOUT_SECONDS"
+    )
+    max_build_repository_mb: int = Field(
+        default=500, gt=0, le=4096, validation_alias="MAX_BUILD_REPOSITORY_MB"
+    )
+    max_build_artifact_mb: int = Field(
+        default=1024, gt=0, le=4096, validation_alias="MAX_BUILD_ARTIFACT_MB"
+    )
+    max_build_cache_mb: int = Field(
+        default=2048, gt=128, le=16384, validation_alias="MAX_BUILD_CACHE_MB"
+    )
+    build_artifact_dir: str = Field(
+        default="artifacts/builds", validation_alias="BUILD_ARTIFACT_DIR"
+    )
+    max_artifact_storage_mb: int = Field(
+        default=10240, gt=0, le=1048576, validation_alias="MAX_ARTIFACT_STORAGE_MB"
+    )
+    artifact_retention_days: int = Field(
+        default=90, gt=0, le=3650, validation_alias="ARTIFACT_RETENTION_DAYS"
+    )
+    signing_profile_dir: str = Field(
+        default="artifacts/signing-profiles", validation_alias="SIGNING_PROFILE_DIR"
+    )
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     @property
     def allowed_origins(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
-
-    @property
-    def signing_is_configured(self) -> bool:
-        return all(
-            (
-                bool(self.signing_keystore_path and self.signing_keystore_path.strip()),
-                bool(self.signing_key_alias and self.signing_key_alias.strip()),
-                bool(self.signing_store_password and self.signing_store_password.get_secret_value()),
-                bool(self.signing_key_password and self.signing_key_password.get_secret_value()),
-            )
-        )
 
 
 settings = Settings()

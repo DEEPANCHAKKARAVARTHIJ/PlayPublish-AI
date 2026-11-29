@@ -11,12 +11,39 @@ from sqlalchemy.orm import sessionmaker
 from backend.builds.engine import BuildEngineError, run_isolated_build, stop_orphaned_builds
 from backend.builds.environment import detect_environment
 from backend.builds.source import BuildSourceError, acquire_repository
-from backend.database.models import BuildArtifact, BuildJob, RepositoryConnection
+from backend.database.models import BuildArtifact, BuildJob, RepositoryConnection, SigningProfile
 from backend.integrations.github import GitHubClient, GitHubError, configured_client
 from backend.settings import settings
 
 LEASE_SECONDS = 60
 MAX_LOG_CHARS = 250_000
+
+
+def _discard_generated(generated: list[dict], factory: sessionmaker) -> None:
+    from backend.builds.artifacts import safe_path
+
+    root = Path(settings.build_artifact_dir).expanduser()
+    for artifact in generated:
+        with factory() as db:
+            referenced = db.scalar(
+                select(BuildArtifact.id).where(
+                    BuildArtifact.relative_path == artifact.get("path", "")
+                )
+            )
+        if referenced:
+            continue
+        try:
+            path = safe_path(root, artifact.get("path", ""))
+        except (OSError, ValueError, RuntimeError):
+            continue
+        path.unlink(missing_ok=True)
+        parent = path.parent
+        while parent != root:
+            try:
+                parent.rmdir()
+            except OSError:
+                break
+            parent = parent.parent
 
 
 def _expired(value: datetime | None, now: datetime) -> bool:
@@ -154,6 +181,8 @@ def process_queued_build(
         stop_orphaned_builds(job_id)
         with factory() as db:
             job = db.get(BuildJob, job_id)
+            if not job or job.worker_id != worker_id or job.status != "running":
+                return True
             connection = db.get(RepositoryConnection, job.repository_connection_id)
             if job.cancel_requested:
                 job.status = "cancelled"
@@ -163,7 +192,9 @@ def process_queued_build(
                 db.commit()
                 return True
             if connection.repository_size_kb > settings.max_build_repository_mb * 1024:
-                raise BuildEngineError("resource_limit", "Repository exceeds configured build size limit.")
+                raise BuildEngineError(
+                    "resource_limit", "Repository exceeds configured build size limit."
+                )
             owner, repository, commit_sha = connection.owner, connection.repository, job.commit_sha
             captured = {
                 "id": job.id,
@@ -172,8 +203,39 @@ def process_queued_build(
                 "variant": job.variant,
                 "artifact_type": job.build_type,
                 "sign_release": job.sign_release,
+                "commit_sha": job.commit_sha,
+                "signing_profile": None,
             }
-        temporary = acquire_repository(owner, repository, commit_sha, github.token)
+            if job.signing_profile_id:
+                profile = db.get(SigningProfile, job.signing_profile_id)
+                if not profile or profile.application_id != job.application_id:
+                    raise BuildEngineError("signing", "Selected signing profile is unavailable.")
+                captured["signing_profile"] = {
+                    "keystore_path": profile.keystore_path,
+                    "keystore_root": str(Path(settings.signing_profile_dir).expanduser()),
+                    "key_alias": profile.key_alias,
+                    "store_password_env": profile.store_password_env,
+                    "key_password_env": profile.key_password_env,
+                    "certificate_sha256": profile.certificate_sha256,
+                    "expected_upload_certificate_sha256": profile.expected_upload_certificate_sha256,
+                    "test_only": profile.test_only,
+                    "production_approved_at": profile.production_approved_at,
+                }
+
+        def should_stop() -> str | None:
+            if stop_event and stop_event.is_set():
+                return "cancelled"
+            with factory() as db:
+                job = db.get(BuildJob, job_id)
+                if not job or job.worker_id != worker_id or job.status != "running":
+                    return "cancelled"
+                if job.cancel_requested:
+                    return "cancelled"
+                if _expired(job.deadline_at, datetime.now(UTC)):
+                    return "timeout"
+            return None
+
+        temporary = acquire_repository(owner, repository, commit_sha, github.token, should_stop)
         root = Path(temporary.name).resolve()
         project_files = _safe_project_files(root)
         environment = detect_environment(project_files)
@@ -183,19 +245,6 @@ def process_queued_build(
                 job.environment = environment
                 job.progress = "Environment detected; starting isolated Gradle build"
                 db.commit()
-
-        def should_stop() -> str | None:
-            if stop_event and stop_event.is_set():
-                return "cancelled"
-            with factory() as db:
-                job = db.get(BuildJob, job_id)
-                if not job or job.worker_id != worker_id:
-                    return "cancelled"
-                if job.cancel_requested:
-                    return "cancelled"
-                if _expired(job.deadline_at, datetime.now(UTC)):
-                    return "timeout"
-            return None
 
         last_persist = 0.0
 
@@ -217,16 +266,22 @@ def process_queued_build(
             workspace=root,
             application_id=captured["application_id"],
             job_id=captured["id"],
+            commit_sha=captured["commit_sha"],
             module_path=captured["module_path"],
             variant=captured["variant"],
             artifact_type=captured["artifact_type"],
             sign_release=captured["sign_release"],
+            signing_profile=captured["signing_profile"],
             on_line=on_line,
             should_stop=should_stop,
         )
         with factory() as db:
             job = db.get(BuildJob, job_id)
+            if not job or job.worker_id != worker_id or job.status != "running":
+                _discard_generated(generated, factory)
+                return True
             if job.cancel_requested:
+                _discard_generated(generated, factory)
                 job.status = "cancelled"
                 job.progress = "Build cancelled"
             else:
@@ -252,9 +307,10 @@ def process_queued_build(
             job.updated_at = datetime.now(UTC)
             db.commit()
     except (BuildEngineError, BuildSourceError, GitHubError) as exc:
+        _discard_generated(generated, factory)
         with factory() as db:
             job = db.get(BuildJob, job_id)
-            if job:
+            if job and job.worker_id == worker_id and job.status == "running":
                 category = getattr(exc, "category", "repository_access")
                 job.status = "cancelled" if category == "cancelled" else "failed"
                 job.error_category = category
@@ -265,12 +321,15 @@ def process_queued_build(
                 job.updated_at = datetime.now(UTC)
                 db.commit()
     except Exception:  # noqa: BLE001
+        _discard_generated(generated, factory)
         with factory() as db:
             job = db.get(BuildJob, job_id)
-            if job:
+            if job and job.worker_id == worker_id and job.status == "running":
                 job.status = "failed"
                 job.error_category = "internal_error"
-                job.error = "Build could not complete; check environment configuration and redacted logs."
+                job.error = (
+                    "Build could not complete; check environment configuration and redacted logs."
+                )
                 job.progress = "Build failed"
                 job.worker_id = None
                 job.lease_expires_at = None
@@ -305,6 +364,7 @@ class BuildWorker:
                 )
             )
             db.commit()
+        self._cleanup_artifacts()
         self.thread = threading.Thread(target=self._run, name="playpublish-build", daemon=True)
         self.thread.start()
 
@@ -315,7 +375,55 @@ class BuildWorker:
             ):
                 self.stopped.wait(0.5)
 
+    def _cleanup_artifacts(self) -> None:
+        from backend.builds.artifacts import cleanup_orphaned_files, safe_path
+
+        root = Path(settings.build_artifact_dir).expanduser()
+        if root.is_symlink():
+            return
+        with self.factory() as db:
+            rows = list(db.scalars(select(BuildArtifact)))
+            cutoff = datetime.now(UTC) - timedelta(days=settings.artifact_retention_days)
+            referenced: set[str] = set()
+            for artifact in rows:
+                created = artifact.created_at
+                if created.tzinfo is None:
+                    created = created.replace(tzinfo=UTC)
+                if created < cutoff:
+                    try:
+                        path = safe_path(root, artifact.relative_path)
+                    except (OSError, ValueError, RuntimeError):
+                        path = None
+                    if path and path.is_file():
+                        path.unlink(missing_ok=True)
+                    db.delete(artifact)
+                else:
+                    referenced.add(artifact.relative_path)
+            db.commit()
+        cleanup_orphaned_files(
+            root,
+            referenced,
+            older_than_seconds=settings.artifact_retention_days * 86400,
+        )
+
     def stop(self) -> None:
         self.stopped.set()
+        active: list[str] = []
+        with self.factory() as db:
+            active = list(
+                db.scalars(
+                    select(BuildJob.id).where(
+                        BuildJob.status == "running", BuildJob.worker_id == self.worker_id
+                    )
+                )
+            )
+            db.execute(
+                update(BuildJob)
+                .where(BuildJob.status == "running", BuildJob.worker_id == self.worker_id)
+                .values(cancel_requested=True, progress="Worker shutting down")
+            )
+            db.commit()
+        for job_id in active:
+            stop_orphaned_builds(job_id)
         if self.thread:
-            self.thread.join(timeout=2)
+            self.thread.join(timeout=20)

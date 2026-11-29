@@ -16,16 +16,44 @@ _PRIVATE_KEY = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
     re.DOTALL,
 )
+_TOKEN_LITERAL = re.compile(
+    r"(?i)\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+    r"AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{20,})\b"
+)
+_SECRET_LITERAL_ASSIGNMENT = re.compile(
+    r"(?i)\b(?:password|passwd|secret|token|api[_-]?key|storepassword|keypassword|private[_-]?key)"
+    r"\s*[:=]\s*(['\"])(?P<value>[^'\"\r\n]{4,})\1"
+)
 
 
 def redact_secrets(value: str, limit: int = 1000) -> str:
     """Redact common credentials before evidence or subprocess output is persisted."""
     value = _PRIVATE_KEY.sub("[private key redacted]", value)
+    value = _TOKEN_LITERAL.sub("[redacted token]", value)
     value = _ASSIGNMENT.sub(lambda match: f"{match['key']}=[redacted]", value)
     value = _BEARER.sub("Bearer [redacted]", value)
     value = _URL_CREDENTIALS.sub(r"\1[redacted]@", value)
     value = _QUERY_SECRET.sub(r"\1[redacted]", value)
     return value[:limit]
+
+
+def contains_secret_material(value: str) -> bool:
+    """Return only a boolean so secret-bearing source can be rejected without logging it."""
+    if _PRIVATE_KEY.search(value) or _TOKEN_LITERAL.search(value):
+        return True
+    for match in _SECRET_LITERAL_ASSIGNMENT.finditer(value):
+        literal = match.group("value").strip().casefold()
+        if (
+            literal
+            not in {"", "none", "null", "changeme", "replace_me", "your_password", "your_token"}
+            and "$" not in literal
+            and "${" not in literal
+            and "getenv" not in literal
+            and "provider" not in literal
+            and "project.property" not in literal
+        ):
+            return True
+    return False
 
 
 def strip_comments(text: str, *, xml: bool = False, toml: bool = False) -> str:

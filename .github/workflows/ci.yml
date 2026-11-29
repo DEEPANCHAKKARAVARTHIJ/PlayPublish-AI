@@ -1,7 +1,7 @@
 name: CI
 on:
   push:
-    branches: [main, phase-1.1-foundation-hardening, phase-2-github-android-analyzer, phase-3-android-build-engine]
+    branches: [main, phase-1.1-foundation-hardening, phase-2-github-android-analyzer, phase-3-android-build-engine, phase-3.1-build-validation-hardening]
   pull_request:
     branches: [main]
 jobs:
@@ -15,7 +15,7 @@ jobs:
           cache: pip
       - run: python -m pip install -e ".[dev]"
       - run: python -m pytest
-      - run: python -m ruff check backend alembic
+      - run: python -m ruff check backend alembic artifact-validator
       - run: docker build -f backend/Dockerfile -t playpublish-api:ci .
       - run: docker build -f frontend/Dockerfile -t playpublish-dashboard:ci frontend
   postgres:
@@ -82,3 +82,32 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
       - run: npm run build
+  android-build-integration:
+    if: vars.ANDROID_FIXTURE_REPOSITORY != '' && vars.ANDROID_FIXTURE_COMMIT_SHA != '' && vars.ANDROID_TOOLCHAIN_IMAGE != '' && vars.ANDROID_VALIDATOR_BASE != ''
+    runs-on: ubuntu-latest
+    env:
+      RUN_ANDROID_BUILD_INTEGRATION: "1"
+      ANDROID_FIXTURE_REPOSITORY: ${{ vars.ANDROID_FIXTURE_REPOSITORY }}
+      ANDROID_FIXTURE_COMMIT_SHA: ${{ vars.ANDROID_FIXTURE_COMMIT_SHA }}
+      BUILD_WORKER_NETWORK: none
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install -e ".[dev]"
+      - name: Build worker and trusted validator from approved pinned bases
+        env:
+          ANDROID_TOOLCHAIN_IMAGE: ${{ vars.ANDROID_TOOLCHAIN_IMAGE }}
+          ANDROID_VALIDATOR_BASE: ${{ vars.ANDROID_VALIDATOR_BASE }}
+        run: |
+          [[ "$ANDROID_TOOLCHAIN_IMAGE" =~ @sha256:[0-9a-f]{64}$ ]]
+          [[ "$ANDROID_VALIDATOR_BASE" =~ @sha256:[0-9a-f]{64}$ ]]
+          [[ "$ANDROID_FIXTURE_COMMIT_SHA" =~ ^[0-9a-f]{40}$ ]]
+          docker build --build-arg ANDROID_TOOLCHAIN_IMAGE="$ANDROID_TOOLCHAIN_IMAGE" -t playpublish-worker:ci build-worker
+          docker build --build-arg ANDROID_VALIDATOR_BASE="$ANDROID_VALIDATOR_BASE" -t playpublish-validator:ci artifact-validator
+          echo "BUILD_WORKER_IMAGE=$(docker image inspect --format '{{.Id}}' playpublish-worker:ci)" >> "$GITHUB_ENV"
+          echo "BUILD_VALIDATOR_IMAGE=$(docker image inspect --format '{{.Id}}' playpublish-validator:ci)" >> "$GITHUB_ENV"
+      - name: Run live GitHub, Docker, APK, AAB, signature and persistence acceptance
+        run: python -m pytest -q backend/tests/integration/test_real_android_build.py

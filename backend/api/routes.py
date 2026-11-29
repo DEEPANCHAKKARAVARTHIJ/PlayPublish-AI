@@ -1,8 +1,11 @@
+import os
+import tempfile
+from datetime import UTC, datetime
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import FileResponse
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
@@ -14,10 +17,20 @@ from backend.api.schemas import (
     ApplicationRead,
     ApprovalDecision,
     BuildStart,
+    ExpectedCertificate,
+    SigningProfileApproval,
+    SigningProfileCreate,
     WorkflowRead,
     WorkflowStart,
 )
+from backend.builds.artifacts import belongs_to_build, verified_path
 from backend.builds.environment import detect_environment
+from backend.builds.signing import (
+    generate_keystore,
+    inspect_keystore,
+    reject_symlink_components,
+    secure_signing_path,
+)
 from backend.database.db import get_db
 from backend.database.models import (
     AnalysisJob,
@@ -27,6 +40,7 @@ from backend.database.models import (
     BuildArtifact,
     BuildJob,
     RepositoryConnection,
+    SigningProfile,
     WorkflowRun,
 )
 from backend.integrations.github import GitHubError, configured_client, token_is_configured
@@ -377,6 +391,346 @@ def build_environment(_: str = Depends(current_user)) -> dict:
     return detect_environment()
 
 
+def _signing_profile_json(profile: SigningProfile) -> dict:
+    return {
+        "id": profile.id,
+        "application_id": profile.application_id,
+        "name": profile.name,
+        "key_alias": profile.key_alias,
+        "certificate_sha256": profile.certificate_sha256,
+        "expected_upload_certificate_sha256": profile.expected_upload_certificate_sha256,
+        "test_only": profile.test_only,
+        "keystore_configured": bool(profile.keystore_path),
+        "key_generation_approved": profile.key_generation_approved_at is not None,
+        "key_generation_approved_at": profile.key_generation_approved_at,
+        "key_generation_approved_by": profile.key_generation_approved_by,
+        "production_approved": profile.production_approved_at is not None,
+        "production_approved_at": profile.production_approved_at,
+        "production_approved_by": profile.production_approved_by,
+        "created_at": profile.created_at,
+    }
+
+
+@router.post("/applications/{application_id}/signing-profiles", status_code=status.HTTP_201_CREATED)
+def create_signing_profile(
+    application_id: str,
+    payload: SigningProfileCreate,
+    db: Session = Depends(get_db),
+    _: str = Depends(current_user),
+) -> dict:
+    app = _application(db, application_id)
+    if not os.getenv(payload.store_password_env) or not os.getenv(payload.key_password_env):
+        raise HTTPException(
+            status_code=422, detail="Referenced signing secrets must be configured on the backend"
+        )
+    profile = SigningProfile(
+        application_id=app.id,
+        name=payload.name,
+        key_alias=payload.key_alias,
+        store_password_env=payload.store_password_env,
+        key_password_env=payload.key_password_env,
+        expected_upload_certificate_sha256=(payload.expected_upload_certificate_sha256 or "")
+        .replace(":", "")
+        .lower()
+        or None,
+        test_only=payload.test_only,
+    )
+    db.add(profile)
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409, detail="A signing profile with this name already exists"
+        ) from exc
+    db.refresh(profile)
+    return _signing_profile_json(profile)
+
+
+@router.post("/applications/{application_id}/signing-profiles/{profile_id}/import")
+async def import_signing_keystore(
+    application_id: str,
+    profile_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    _: str = Depends(current_user),
+) -> dict:
+    profile = db.scalar(
+        select(SigningProfile).where(
+            SigningProfile.id == profile_id, SigningProfile.application_id == application_id
+        )
+    )
+    if profile is None:
+        raise HTTPException(status_code=404, detail="Signing profile not found")
+    if profile.keystore_path:
+        raise HTTPException(
+            status_code=409, detail="This signing profile already has an immutable keystore"
+        )
+    if (
+        request.headers.get("content-type", "").split(";", 1)[0].strip()
+        != "application/octet-stream"
+    ):
+        raise HTTPException(
+            status_code=415, detail="Upload the keystore as application/octet-stream"
+        )
+    if (
+        request.headers.get("content-length", "").isdigit()
+        and int(request.headers["content-length"]) > 20 * 1024 * 1024
+    ):
+        raise HTTPException(status_code=413, detail="Keystore must be between 1 byte and 20 MiB")
+    contents = bytearray()
+    async for chunk in request.stream():
+        if len(contents) + len(chunk) > 20 * 1024 * 1024:
+            raise HTTPException(
+                status_code=413, detail="Keystore must be between 1 byte and 20 MiB"
+            )
+        contents.extend(chunk)
+    if not contents:
+        raise HTTPException(status_code=413, detail="Keystore must be between 1 byte and 20 MiB")
+    root = Path(settings.signing_profile_dir).expanduser()
+    try:
+        reject_symlink_components(root)
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=409, detail="Signing profile directory cannot contain symlinks"
+        ) from exc
+    root.mkdir(parents=True, exist_ok=True)
+    if root.is_symlink():
+        raise HTTPException(status_code=409, detail="Signing profile directory cannot be a symlink")
+    try:
+        secure_signing_path(root, directory=True)
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=500, detail="Signing storage permissions could not be secured"
+        ) from exc
+    root = root.resolve()
+    destination = root / f"{profile.id}.keystore"
+    if destination.exists() or destination.is_symlink():
+        raise HTTPException(status_code=409, detail="Keystore destination already exists")
+    fd, temporary_name = tempfile.mkstemp(prefix=".keystore-", dir=root)
+    temporary = Path(temporary_name)
+    linked = False
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            secure_signing_path(temporary)
+            stream.write(contents)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            fingerprint = inspect_keystore(
+                temporary, profile.key_alias, profile.store_password_env, profile.key_password_env
+            )
+        except RuntimeError as exc:
+            raise HTTPException(
+                status_code=422, detail="Keystore password or alias verification failed"
+            ) from exc
+        expected = profile.expected_upload_certificate_sha256
+        if expected and expected != fingerprint:
+            raise HTTPException(
+                status_code=422,
+                detail="Keystore certificate does not match the expected upload certificate",
+            )
+        os.link(temporary, destination)
+        linked = True
+        profile.keystore_path = str(destination)
+        profile.certificate_sha256 = fingerprint
+        db.commit()
+    except Exception:
+        if linked:
+            destination.unlink(missing_ok=True)
+        db.rollback()
+        raise
+    finally:
+        temporary.unlink(missing_ok=True)
+    db.refresh(profile)
+    return _signing_profile_json(profile)
+
+
+@router.post("/applications/{application_id}/signing-profiles/{profile_id}/approve-key-generation")
+def approve_key_generation(
+    application_id: str,
+    profile_id: str,
+    payload: SigningProfileApproval,
+    db: Session = Depends(get_db),
+    approver: str = Depends(current_user),
+) -> dict:
+    profile = db.scalar(
+        select(SigningProfile).where(
+            SigningProfile.id == profile_id, SigningProfile.application_id == application_id
+        )
+    )
+    if profile is None:
+        raise HTTPException(status_code=404, detail="Signing profile not found")
+    if not payload.approved or profile.keystore_path or profile.key_generation_approved_at:
+        raise HTTPException(
+            status_code=409,
+            detail="Key generation requires one explicit approval before a keystore exists",
+        )
+    profile.key_generation_approved_at = datetime.now(UTC)
+    profile.key_generation_approved_by = approver
+    db.commit()
+    db.refresh(profile)
+    return _signing_profile_json(profile)
+
+
+@router.post("/applications/{application_id}/signing-profiles/{profile_id}/generate")
+def generate_signing_keystore(
+    application_id: str,
+    profile_id: str,
+    db: Session = Depends(get_db),
+    _: str = Depends(current_user),
+) -> dict:
+    profile = db.scalar(
+        select(SigningProfile).where(
+            SigningProfile.id == profile_id, SigningProfile.application_id == application_id
+        )
+    )
+    if profile is None:
+        raise HTTPException(status_code=404, detail="Signing profile not found")
+    if not profile.key_generation_approved_at or profile.keystore_path:
+        raise HTTPException(
+            status_code=409, detail="Explicit key-generation approval is required first"
+        )
+    root = Path(settings.signing_profile_dir).expanduser()
+    try:
+        reject_symlink_components(root)
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=409, detail="Signing profile directory cannot contain symlinks"
+        ) from exc
+    root.mkdir(parents=True, exist_ok=True)
+    if root.is_symlink():
+        raise HTTPException(status_code=409, detail="Signing profile directory cannot be a symlink")
+    try:
+        secure_signing_path(root, directory=True)
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=500, detail="Signing storage permissions could not be secured"
+        ) from exc
+    final_path = root.resolve() / f"{profile.id}.keystore"
+    if final_path.exists() or final_path.is_symlink():
+        raise HTTPException(status_code=409, detail="Keystore destination already exists")
+    fd, temporary_name = tempfile.mkstemp(prefix=f".{profile.id}-", suffix=".keystore", dir=root)
+    os.close(fd)
+    path = Path(temporary_name)
+    path.unlink(missing_ok=True)
+    linked = False
+    try:
+        fingerprint = generate_keystore(
+            path, profile.key_alias, profile.store_password_env, profile.key_password_env
+        )
+        secure_signing_path(path)
+        expected = profile.expected_upload_certificate_sha256
+        if expected and expected != fingerprint:
+            raise HTTPException(
+                status_code=422,
+                detail="Generated certificate does not match the expected upload certificate",
+            )
+        os.link(path, final_path)
+        linked = True
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=422, detail="Keystore generation failed; check backend secrets and JDK"
+        ) from exc
+    except Exception:
+        if linked:
+            final_path.unlink(missing_ok=True)
+        raise
+    finally:
+        path.unlink(missing_ok=True)
+    secure_signing_path(final_path)
+    profile.keystore_path = str(final_path)
+    profile.certificate_sha256 = fingerprint
+    try:
+        db.commit()
+    except Exception:
+        final_path.unlink(missing_ok=True)
+        db.rollback()
+        raise
+    db.refresh(profile)
+    return _signing_profile_json(profile)
+
+
+@router.post("/applications/{application_id}/signing-profiles/{profile_id}/approve-production")
+def approve_production_signing(
+    application_id: str,
+    profile_id: str,
+    payload: SigningProfileApproval,
+    db: Session = Depends(get_db),
+    approver: str = Depends(current_user),
+) -> dict:
+    profile = db.scalar(
+        select(SigningProfile).where(
+            SigningProfile.id == profile_id, SigningProfile.application_id == application_id
+        )
+    )
+    if profile is None:
+        raise HTTPException(status_code=404, detail="Signing profile not found")
+    if (
+        not payload.approved
+        or profile.test_only
+        or not profile.keystore_path
+        or not profile.certificate_sha256
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="Production approval requires a verified non-test keystore and explicit approval",
+        )
+    if profile.expected_upload_certificate_sha256 != profile.certificate_sha256:
+        raise HTTPException(
+            status_code=409,
+            detail="Verified certificate must match the expected upload certificate",
+        )
+    profile.production_approved_at = datetime.now(UTC)
+    profile.production_approved_by = approver
+    db.commit()
+    db.refresh(profile)
+    return _signing_profile_json(profile)
+
+
+@router.put(
+    "/applications/{application_id}/signing-profiles/{profile_id}/expected-upload-certificate"
+)
+def set_expected_upload_certificate(
+    application_id: str,
+    profile_id: str,
+    payload: ExpectedCertificate,
+    db: Session = Depends(get_db),
+    _: str = Depends(current_user),
+) -> dict:
+    profile = db.scalar(
+        select(SigningProfile).where(
+            SigningProfile.id == profile_id, SigningProfile.application_id == application_id
+        )
+    )
+    if profile is None:
+        raise HTTPException(status_code=404, detail="Signing profile not found")
+    if profile.test_only or not profile.keystore_path or profile.production_approved_at:
+        raise HTTPException(
+            status_code=409,
+            detail="Expected certificate is only configurable for an unapproved production profile",
+        )
+    profile.expected_upload_certificate_sha256 = payload.certificate_sha256.replace(":", "").lower()
+    db.commit()
+    db.refresh(profile)
+    return _signing_profile_json(profile)
+
+
+@router.get("/applications/{application_id}/signing-profiles")
+def list_signing_profiles(
+    application_id: str,
+    db: Session = Depends(get_db),
+    _: str = Depends(current_user),
+) -> list[dict]:
+    _application(db, application_id)
+    profiles = db.scalars(
+        select(SigningProfile)
+        .where(SigningProfile.application_id == application_id)
+        .order_by(SigningProfile.created_at)
+    )
+    return [_signing_profile_json(profile) for profile in profiles]
+
+
 @router.post("/applications/{application_id}/builds", status_code=status.HTTP_202_ACCEPTED)
 def start_build(
     application_id: str,
@@ -397,12 +751,45 @@ def start_build(
     if payload.artifact_type == "aab" and not is_release:
         raise HTTPException(status_code=422, detail="Android App Bundles require a Release variant")
     if payload.sign_release and not is_release:
-        raise HTTPException(status_code=422, detail="Only a Release variant can use the release signer")
-    if payload.sign_release and not settings.signing_is_configured:
         raise HTTPException(
-            status_code=409,
-            detail="Release signing is not configured in backend secret settings",
+            status_code=422, detail="Only a Release variant can use the release signer"
         )
+    signing_profile = None
+    if payload.sign_release:
+        if not payload.signing_profile_id:
+            raise HTTPException(
+                status_code=409, detail="Select an application-specific signing profile"
+            )
+        signing_profile = db.scalar(
+            select(SigningProfile).where(
+                SigningProfile.id == payload.signing_profile_id,
+                SigningProfile.application_id == app.id,
+            )
+        )
+        if (
+            signing_profile is None
+            or not signing_profile.keystore_path
+            or not signing_profile.certificate_sha256
+            or Path(signing_profile.keystore_path).is_symlink()
+            or not Path(signing_profile.keystore_path).is_file()
+            or not os.getenv(signing_profile.store_password_env)
+            or not os.getenv(signing_profile.key_password_env)
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Signing profile is incomplete or its secret references are unavailable",
+            )
+        if not signing_profile.test_only and (
+            not signing_profile.production_approved_at
+            or signing_profile.expected_upload_certificate_sha256
+            != signing_profile.certificate_sha256
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Production signing requires explicit profile approval and a matching upload certificate",
+            )
+    elif payload.signing_profile_id:
+        raise HTTPException(status_code=422, detail="A signing profile requires sign_release=true")
     branch = payload.branch or connection.default_branch
     try:
         github = configured_client()
@@ -410,7 +797,8 @@ def start_build(
             commits = github.commits(connection.owner, connection.repository, branch)
             if not any(item["commit_sha"] == payload.commit_sha for item in commits):
                 raise HTTPException(
-                    status_code=422, detail="Selected commit is not in the selected branch's recent history"
+                    status_code=422,
+                    detail="Selected commit is not in the selected branch's recent history",
                 )
         sha = github.commit(connection.owner, connection.repository, payload.commit_sha or branch)
     except GitHubError as exc:
@@ -438,9 +826,16 @@ def start_build(
         None,
     )
     if module is None or module.get("kind") != "application":
-        raise HTTPException(status_code=422, detail="Selected module is not a verified Android application module")
-    if module.get("variants") and normalized_variant not in module["variants"]:
-        raise HTTPException(status_code=422, detail="Selected build variant was not found in this application module")
+        raise HTTPException(
+            status_code=422, detail="Selected module is not a verified Android application module"
+        )
+    if module.get("variants") and normalized_variant.casefold() not in {
+        str(variant).casefold() for variant in module["variants"]
+    }:
+        raise HTTPException(
+            status_code=422,
+            detail="Selected build variant was not found in this application module",
+        )
     active = db.scalar(
         select(BuildJob).where(
             BuildJob.application_id == app.id,
@@ -478,6 +873,7 @@ def start_build(
         variant=normalized_variant,
         build_type=payload.artifact_type,
         sign_release=payload.sign_release,
+        signing_profile_id=signing_profile.id if signing_profile else None,
         attempt_index=attempts + 1,
     )
     db.add(job)
@@ -524,9 +920,7 @@ def build_status(
     _: str = Depends(current_user),
 ) -> dict:
     job = db.scalar(
-        select(BuildJob).where(
-            BuildJob.application_id == application_id, BuildJob.id == job_id
-        )
+        select(BuildJob).where(BuildJob.application_id == application_id, BuildJob.id == job_id)
     )
     if job is None:
         raise HTTPException(status_code=404, detail="Build job not found")
@@ -541,25 +935,49 @@ def cancel_build(
     _: str = Depends(current_user),
 ) -> dict:
     job = db.scalar(
-        select(BuildJob).where(
-            BuildJob.application_id == application_id, BuildJob.id == job_id
-        )
+        select(BuildJob).where(BuildJob.application_id == application_id, BuildJob.id == job_id)
     )
     if job is None:
         raise HTTPException(status_code=404, detail="Build job not found")
     if job.status == "queued":
-        job.status, job.progress = "cancelled", "Cancelled before execution"
+        changed = db.execute(
+            update(BuildJob)
+            .where(BuildJob.id == job.id, BuildJob.status == "queued")
+            .values(
+                status="cancelled",
+                progress="Cancelled before execution",
+                updated_at=datetime.now(UTC),
+            )
+        ).rowcount
     elif job.status == "running":
-        job.cancel_requested = True
-        job.progress = "Cancellation requested"
+        changed = db.execute(
+            update(BuildJob)
+            .where(
+                BuildJob.id == job.id,
+                BuildJob.status == "running",
+                BuildJob.worker_id == job.worker_id,
+            )
+            .values(
+                cancel_requested=True,
+                progress="Cancellation requested",
+                updated_at=datetime.now(UTC),
+            )
+        ).rowcount
     else:
         raise HTTPException(status_code=409, detail="Only active build jobs can be cancelled")
+    if changed != 1:
+        db.rollback()
+        raise HTTPException(
+            status_code=409, detail="Build job changed while cancellation was requested"
+        )
     db.commit()
     db.refresh(job)
     return _build_json(job, db)
 
 
-@router.post("/applications/{application_id}/builds/{job_id}/retry", status_code=status.HTTP_202_ACCEPTED)
+@router.post(
+    "/applications/{application_id}/builds/{job_id}/retry", status_code=status.HTTP_202_ACCEPTED
+)
 def retry_build(
     application_id: str,
     job_id: str,
@@ -567,25 +985,28 @@ def retry_build(
     _: str = Depends(current_user),
 ) -> dict:
     previous = db.scalar(
-        select(BuildJob).where(
-            BuildJob.application_id == application_id, BuildJob.id == job_id
-        )
+        select(BuildJob).where(BuildJob.application_id == application_id, BuildJob.id == job_id)
     )
     if previous is None:
         raise HTTPException(status_code=404, detail="Build job not found")
     if previous.status not in ("failed", "cancelled"):
-        raise HTTPException(status_code=409, detail="Only failed or cancelled builds can be retried")
-    attempts = db.scalar(
-        select(func.count())
-        .select_from(BuildJob)
-        .where(
-            BuildJob.application_id == previous.application_id,
-            BuildJob.commit_sha == previous.commit_sha,
-            BuildJob.module_path == previous.module_path,
-            BuildJob.variant == previous.variant,
-            BuildJob.build_type == previous.build_type,
+        raise HTTPException(
+            status_code=409, detail="Only failed or cancelled builds can be retried"
         )
-    ) or 0
+    attempts = (
+        db.scalar(
+            select(func.count())
+            .select_from(BuildJob)
+            .where(
+                BuildJob.application_id == previous.application_id,
+                BuildJob.commit_sha == previous.commit_sha,
+                BuildJob.module_path == previous.module_path,
+                BuildJob.variant == previous.variant,
+                BuildJob.build_type == previous.build_type,
+            )
+        )
+        or 0
+    )
     if attempts >= 3:
         raise HTTPException(status_code=409, detail="Build retry limit reached for this commit")
     retry = BuildJob(
@@ -597,6 +1018,7 @@ def retry_build(
         variant=previous.variant,
         build_type=previous.build_type,
         sign_release=previous.sign_release,
+        signing_profile_id=previous.signing_profile_id,
         attempt_index=attempts + 1,
     )
     db.add(retry)
@@ -620,6 +1042,7 @@ def _build_json(job: BuildJob, db: Session) -> dict:
         "variant": job.variant,
         "artifact_type": job.build_type,
         "sign_release": job.sign_release,
+        "signing_profile_id": job.signing_profile_id,
         "status": job.status,
         "progress": job.progress,
         "error_category": job.error_category,
@@ -650,25 +1073,23 @@ def download_build_artifact(
     _: str = Depends(current_user),
 ) -> FileResponse:
     job = db.scalar(
-        select(BuildJob).where(
-            BuildJob.application_id == application_id, BuildJob.id == job_id
-        )
+        select(BuildJob).where(BuildJob.application_id == application_id, BuildJob.id == job_id)
     )
     artifact = db.scalar(
-        select(BuildArtifact).where(
-            BuildArtifact.job_id == job_id, BuildArtifact.id == artifact_id
-        )
+        select(BuildArtifact).where(BuildArtifact.job_id == job_id, BuildArtifact.id == artifact_id)
     )
     if job is None or artifact is None:
         raise HTTPException(status_code=404, detail="Build artifact not found")
-    base = Path(settings.build_artifact_dir).expanduser().resolve()
-    artifact_path = (base / artifact.relative_path).resolve()
+    if not belongs_to_build(artifact.relative_path, application_id, job_id, artifact.sha256):
+        raise HTTPException(
+            status_code=409, detail="Artifact storage binding does not match this build"
+        )
     try:
-        artifact_path.relative_to(base)
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail="Build artifact not found") from exc
-    if not artifact_path.is_file() or artifact_path.is_symlink():
-        raise HTTPException(status_code=404, detail="Build artifact is unavailable")
+        artifact_path = verified_path(
+            Path(settings.build_artifact_dir).expanduser(), artifact.relative_path, artifact.sha256
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=409, detail="Artifact integrity check failed") from exc
     return FileResponse(
         artifact_path,
         media_type="application/octet-stream",
