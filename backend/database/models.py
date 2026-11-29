@@ -2,7 +2,17 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from uuid import uuid4
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import (
+    JSON,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    text,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from backend.database.db import Base
@@ -46,6 +56,7 @@ class WorkflowRun(Base):
     status: Mapped[str] = mapped_column(String(32), default=WorkflowStatus.QUEUED, nullable=False)
     current_step: Mapped[str | None] = mapped_column(String(80))
     idempotency_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    request_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(
@@ -103,3 +114,115 @@ class WorkflowEvent(Base):
     details: Mapped[dict | None] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     run: Mapped[WorkflowRun] = relationship(back_populates="events")
+
+
+class RepositoryConnection(Base):
+    __tablename__ = "repository_connections"
+    __table_args__ = (UniqueConstraint("application_id", name="uq_repository_application"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
+    owner: Mapped[str] = mapped_column(String(100), nullable=False)
+    repository: Mapped[str] = mapped_column(String(100), nullable=False)
+    visibility: Mapped[str] = mapped_column(String(16), nullable=False)
+    default_branch: Mapped[str] = mapped_column(String(255), nullable=False)
+    repository_size_kb: Mapped[int] = mapped_column(Integer, nullable=False)
+    connected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class AnalysisJob(Base):
+    __tablename__ = "analysis_jobs"
+    __table_args__ = (
+        UniqueConstraint(
+            "application_id", "commit_sha", "attempt_index", name="uq_analysis_attempt"
+        ),
+        Index(
+            "uq_analysis_active_commit",
+            "application_id",
+            "commit_sha",
+            unique=True,
+            sqlite_where=text("status IN ('queued', 'running')"),
+            postgresql_where=text("status IN ('queued', 'running')"),
+        ),
+    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
+    repository_connection_id: Mapped[str] = mapped_column(
+        ForeignKey("repository_connections.id"), nullable=False
+    )
+    branch: Mapped[str] = mapped_column(String(255), nullable=False)
+    commit_sha: Mapped[str] = mapped_column(String(40), nullable=False)
+    attempt_index: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="queued")
+    progress: Mapped[str] = mapped_column(String(255), nullable=False, default="Queued")
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
+
+
+class AnalysisReport(Base):
+    __tablename__ = "analysis_reports"
+    __table_args__ = (
+        UniqueConstraint("application_id", "commit_sha", name="uq_analysis_app_commit"),
+    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    job_id: Mapped[str] = mapped_column(ForeignKey("analysis_jobs.id"), unique=True, nullable=False)
+    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
+    commit_sha: Mapped[str] = mapped_column(String(40), nullable=False)
+    summary: Mapped[dict] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class EvidenceRecord(Base):
+    __tablename__ = "evidence_records"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    report_id: Mapped[str] = mapped_column(ForeignKey("analysis_reports.id"), nullable=False)
+    category: Mapped[str] = mapped_column(String(64), nullable=False)
+    detected_value: Mapped[str] = mapped_column(Text, nullable=False)
+    source_file: Mapped[str] = mapped_column(String(1024), nullable=False)
+    source_line: Mapped[int | None] = mapped_column(Integer)
+    evidence: Mapped[str] = mapped_column(Text, nullable=False)
+    confidence: Mapped[str] = mapped_column(String(16), nullable=False)
+    verification_status: Mapped[str] = mapped_column(String(16), nullable=False)
+    recommended_action: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class DetectedDependency(Base):
+    __tablename__ = "detected_dependencies"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    report_id: Mapped[str] = mapped_column(ForeignKey("analysis_reports.id"), nullable=False)
+    coordinate: Mapped[str] = mapped_column(String(500), nullable=False)
+    source_file: Mapped[str] = mapped_column(String(1024), nullable=False)
+    source_line: Mapped[int | None] = mapped_column(Integer)
+    evidence: Mapped[str] = mapped_column(Text, nullable=False)
+    category: Mapped[str] = mapped_column(String(64), nullable=False)
+    confidence: Mapped[str] = mapped_column(String(16), nullable=False)
+    verification_status: Mapped[str] = mapped_column(String(16), nullable=False, default="verified")
+
+
+class DetectedPermission(Base):
+    __tablename__ = "detected_permissions"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    report_id: Mapped[str] = mapped_column(ForeignKey("analysis_reports.id"), nullable=False)
+    permission: Mapped[str] = mapped_column(String(255), nullable=False)
+    source_file: Mapped[str] = mapped_column(String(1024), nullable=False)
+    source_line: Mapped[int | None] = mapped_column(Integer)
+    confidence: Mapped[str] = mapped_column(String(16), nullable=False)
+    verification_status: Mapped[str] = mapped_column(String(16), nullable=False, default="verified")
+
+
+class ComplianceFinding(Base):
+    __tablename__ = "compliance_findings"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    report_id: Mapped[str] = mapped_column(ForeignKey("analysis_reports.id"), nullable=False)
+    category: Mapped[str] = mapped_column(String(64), nullable=False)
+    detected_value: Mapped[str] = mapped_column(Text, nullable=False)
+    source_file: Mapped[str] = mapped_column(String(1024), nullable=False)
+    source_line: Mapped[int | None] = mapped_column(Integer)
+    evidence: Mapped[str] = mapped_column(Text, nullable=False)
+    confidence: Mapped[str] = mapped_column(String(16), nullable=False)
+    verification_status: Mapped[str] = mapped_column(String(16), nullable=False)
+    recommended_action: Mapped[str] = mapped_column(Text, nullable=False)

@@ -2,44 +2,41 @@
 
 ## Phase 1 — Foundation
 
-Phase 1 is available on `main` at commit `0fef206`. The dashboard, FastAPI service, SQLite persistence, mock preparation workflow, and initial CI were created and pushed. The mock workflow still does not clone source, build/sign an AAB, contact Play Console, or publish.
+Phase 1 is available on `main`. It introduced the FastAPI service, SQLite persistence, dashboard shell, and a mock preparation workflow. The mock workflow does not build/sign artifacts, contact Google Play, or publish.
 
 ## Phase 1.1 — Foundation Hardening
 
-### Completed on `phase-1.1-foundation-hardening`
+Phase 1.1 was reviewed and merged into `main` at `c0b8a2e` (PR #1). It added isolated test databases, Alembic migrations, PostgreSQL driver support, local authentication, atomic approvals, loopback defaults, strict GitHub URL validation, secret ignore rules, Ruff/CI, and ordered workflow steps.
 
-- Replaced global engine use and destructive test `drop_all` setup with app-owned engines and test-specific temporary SQLite URLs. Added a sentinel-file preservation test.
-- Added Alembic environment and an initial migration. New databases receive all tables; existing Phase 1 schemas gain ordered steps and application-scoped idempotency while preserving rows.
-- Added psycopg 3 binary driver support.
-- Added Argon2 password verification, signed eight-hour bearer tokens, protected application/workflow endpoints, and a dashboard login/logout flow. The API requires `APP_USERNAME`, `APP_PASSWORD`, and a 32-character `APP_AUTH_SECRET` at startup.
-- Removed client-supplied approval identities; the API derives the recorded identity from the verified token. Approval transitions use conditional SQL updates in one transaction.
-- Added a database unique constraint and race test for idempotent workflow starts.
-- Added persisted workflow step order.
-- Restricted local API/Vite defaults and Docker host ports to loopback.
-- Added strict HTTPS GitHub repository URL validation and expanded `.gitignore`/`.dockerignore` for secrets, keystores, databases, and private artifacts.
-- Updated CI for Ruff, isolated database tests, Docker image builds, and `npm ci`.
-- Updated README and development plan with Phase 1’s `main` availability and Phase 1.1 usage details.
+## Phase 2 — GitHub Integration and Android Project Analyzer
 
-### Validation
+### Implementation on `phase-2-github-android-analyzer` (not merged)
 
-- `python -m pytest -q`: 19 passed (Python 3.15.2; the host has one Starlette/httpx deprecation warning).
-- `python -m ruff check backend alembic`: passed.
-- `npm ci`: passed; audit reported zero vulnerabilities.
-- `npm run build`: passed (Vite 7 production build).
+- Added backend-only GitHub REST authentication using `GITHUB_TOKEN`, fixed API host, redirects disabled, bounded request timeouts/retries, repository size and text limits, symlink/path traversal rejection, and automatically cleaned temporary workspaces.
+- Added authenticated repository validation, metadata, branch and recent commit selection, analysis queue/status/report/history/retry endpoints, and exact commit SHA binding.
+- Added durable repository connections, jobs, reports, evidence, dependency, permission, and compliance models and an additive Alembic migration. Startup recovers jobs left in `running` state.
+- Added a static Android analyzer for Groovy/Kotlin Gradle DSL, manifests/resources, version catalogs, multi-module layouts, SDK/application/version data, permissions, dependency families, Compose, network indicators, signing prompts, and unknown data-collection status. It never executes Gradle, source code, hooks, or binaries.
+- Added application workspace UI for repository connection, branch/commit selection, analysis progress, report/history, permissions, dependencies, and compliance evidence. Dashboard metrics now use API data.
+- Added login throttling, rejection of conflicting workflow idempotency payloads, Compose CORS for `localhost` and `127.0.0.1`, PostgreSQL integration CI, and Docker Compose startup/API smoke CI.
+
+### Actual repository source review
+
+The connected GitHub account can access the private Android game `Animal-Sound-Safari`. Its `settings.gradle.kts`, `app/build.gradle.kts`, `app/src/main/AndroidManifest.xml`, `gradle/libs.versions.toml`, and `app/src/main/res/values/strings.xml` were inspected as source text (no build or Gradle execution). The inspected configuration declares Kotlin DSL, one `:app` module, application ID `com.prem.animalsoundsafari`, app name `Animal Sound Safari`, version name `2.0.0`, version code `2`, min SDK `24`, target SDK `34`, compile SDK `34`, Jetpack Compose, and no manifest permissions. The catalog contains AndroidX Compose/navigation dependencies. Firebase, ads, billing, and analytics are not declared in the inspected catalog/build file. This GitHub connector review validates actual repository content, but is not a live test of the application's private-repository API path.
+
+### Validation and blockers
+
+- `python -m pytest -q`: 29 passed, 1 skipped (PostgreSQL service-only test); one upstream Starlette/httpx deprecation warning.
+- `python -m ruff check backend alembic` and Ruff format check: passed.
+- `npm ci`: passed with zero reported vulnerabilities. `npm run build`: passed.
 - `git diff --check`: passed.
-- Docker is unavailable in the local environment. CI now builds both Docker images; local image builds are not verified.
-- PostgreSQL driver is installed from project dependencies, but no PostgreSQL service is available here, so a live PostgreSQL migration/test is not verified.
+- PostgreSQL integration test is configured to use a fresh PostgreSQL 16 CI service. It skips locally unless `TEST_POSTGRES_URL` is set.
+- Docker is not installed locally, so local image/Compose execution is unavailable. CI builds both images and runs the Compose smoke checks.
+- Neither a local `.env` nor a process `GITHUB_TOKEN` is configured. The application therefore cannot authenticate to private repositories in this local runtime. The connected GitHub tool can inspect the user's private source, but its token is not exposed to application code.
+- GitHub Actions status and PR URL are pending branch push and pull request creation.
 
-### Security findings and limits
+### Security boundaries
 
-- Tests only construct applications against per-test temporary SQLite files; they do not import a shared engine or drop application tables.
-- The `.env` file remains local and untracked. Operators must choose a strong password and unique signing secret before startup.
-- The initial Alembic migration refuses downgrade because dropping the baseline tables would risk losing Phase 1 data.
-- Login throttling and multi-user account management are not implemented; this phase provides one configured local account for loopback use.
-- Private GitHub access, repository fetching, and Android analysis belong to Phase 2 and have not been implemented.
-
-### GitHub
-
-- Branch: `phase-1.1-foundation-hardening`
-- Pull request: [#1 — Phase 1.1: Harden local foundation](https://github.com/DEEPANCHAKKARAVARTHIJ/PlayPublish-AI/pull/1)
-- Merge status: not merged.
+- GitHub tokens are not stored in application database records, API responses, frontend storage, logs, or AI/model context. Only a boolean token-configured indicator is exposed.
+- Outbound requests target `https://api.github.com` only. Repository paths/refs are validated, redirects are disabled, and unsafe symlinks/paths are skipped.
+- Analysis retrieves bounded text files only into an automatically cleaned temporary directory. It does not run repository scripts, Gradle, Git hooks, builds, or binaries.
+- Reports are static evidence, not proof of runtime data practices or Google Play compliance. Inferred and unresolved values require human verification.

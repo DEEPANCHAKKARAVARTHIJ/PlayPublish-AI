@@ -1,4 +1,4 @@
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -9,6 +9,11 @@ class Settings(BaseSettings):
     auth_username: str | None = None
     auth_password: SecretStr | None = None
     auth_secret: SecretStr | None = None
+    github_token: SecretStr | None = None
+    github_timeout_seconds: int = Field(default=12, gt=0, le=60)
+    max_repository_size_mb: int = Field(default=250, gt=0, le=2048)
+    max_analysis_files: int = Field(default=2500, gt=0, le=10000)
+    max_analysis_bytes: int = Field(default=20971520, gt=0, le=104857600)
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
