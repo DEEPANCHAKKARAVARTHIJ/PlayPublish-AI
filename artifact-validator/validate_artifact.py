@@ -13,6 +13,9 @@ import zipfile
 from pathlib import Path
 from xml.etree import ElementTree
 
+ANDROID_ABIS = {"armeabi-v7a", "arm64-v8a", "x86", "x86_64"}
+PACKAGE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+\Z")
+
 
 def tool(args: list[str], timeout: int = 40) -> tuple[int, str]:
     result = subprocess.run(
@@ -39,6 +42,7 @@ def main() -> int:
     parser.add_argument("--type", choices=("apk", "aab"), required=True)
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--max-size-bytes", type=int, default=1024 * 1024 * 1024)
+    parser.add_argument("--expected-variant", required=True)
     args = parser.parse_args()
     path = args.input
     if args.max_size_bytes <= 0 or not path.is_file() or path.stat().st_size > args.max_size_bytes:
@@ -63,12 +67,13 @@ def main() -> int:
             {
                 match.group(1)
                 for name in names
-                if (match := re.match(r"(?:base/)?lib/([^/]+)/.+\.so$", name))
+                if (match := re.match(r"(?:[^/]+/)?lib/([^/]+)/.+\.so$", name))
             }
         )
         libraries = sorted(
-            name for name in names if re.match(r"(?:base/)?lib/[^/]+/.+\.so$", name)
+            name for name in names if re.match(r"(?:[^/]+/)?lib/[^/]+/.+\.so$", name)
         )[:500]
+        invalid_abis = sorted(set(abis) - ANDROID_ABIS)
 
     metadata: dict[str, object] = {}
     permissions: list[str] = []
@@ -144,6 +149,14 @@ def main() -> int:
     with path.open("rb") as source:
         for chunk in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(chunk)
+    if not PACKAGE_NAME.fullmatch(str(metadata.get("application_id") or "")):
+        raise SystemExit("artifact application ID is missing or invalid")
+    if not re.fullmatch(r"[1-9][0-9]*", str(metadata.get("version_code") or "")):
+        raise SystemExit("artifact version code is missing or invalid")
+    if not isinstance(metadata.get("version_name"), str) or not metadata["version_name"].strip():
+        raise SystemExit("artifact version name is missing")
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", args.expected_variant):
+        raise SystemExit("expected build variant is invalid")
     report = {
         "artifact_type": args.type,
         "manifest_file": "AndroidManifest.xml"
@@ -154,10 +167,15 @@ def main() -> int:
         "permissions": sorted(set(permissions)),
         "supported_abis": abis,
         "native_libraries": libraries,
+        "native_library_compatibility": "failed"
+        if invalid_abis
+        else ("passed" if libraries else "no_native_libraries"),
+        "unsupported_abis": invalid_abis,
         "signature_status": status,
         "certificate_sha256": cert,
         "alignment": alignment,
         "bundletool_validation": "passed" if args.type == "aab" else "not_applicable",
+        "build_variant": args.expected_variant,
         "artifact_size_bytes": path.stat().st_size,
         "sha256": digest.hexdigest(),
         "publishing_eligibility": "ineligible"

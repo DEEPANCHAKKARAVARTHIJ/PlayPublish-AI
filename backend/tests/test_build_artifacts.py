@@ -18,10 +18,16 @@ from backend.builds.artifacts import (
 from backend.builds.engine import (
     BuildEngineError,
     _docker_environment,
+    _gradle_worker_script,
+    _image_environment_flags,
+    _match_analysis_metadata,
     _safe_tar,
+    _verify_selected_variant,
+    _worker_container_environment_flags,
     gradle_task,
     validate_artifact,
 )
+from backend.builds.images import is_immutable_image_reference
 from backend.builds.signing import signing_environment
 from backend.builds.source import BuildSourceError, acquire_repository
 from backend.builds.validation import validate_with_trusted_tools
@@ -185,6 +191,81 @@ def test_docker_host_environment_never_forwards_signing_or_github_secrets(monkey
     assert "PLAYPUBLISH_TEST_STORE_PASS" not in docker_env
 
 
+def test_immutable_image_references_accept_local_ids_and_registry_digests() -> None:
+    assert is_immutable_image_reference("sha256:" + "a" * 64)
+    assert is_immutable_image_reference("ghcr.io/example/worker@sha256:" + "b" * 64)
+    assert is_immutable_image_reference("android-worker@sha256:" + "c" * 64)
+    assert not is_immutable_image_reference("ghcr.io/example/worker:latest")
+    assert not is_immutable_image_reference("sha256:latest")
+
+
+def test_worker_environment_paths_override_inherited_sanitization(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "backend.builds.engine._image_environment_flags",
+        lambda _image: ["--env=HOME=", "--env=GRADLE_USER_HOME=", "--env=ANDROID_HOME="],
+    )
+    flags = _worker_container_environment_flags("sha256:" + "a" * 64)
+    assert flags.index("--env=HOME=/home/build") > flags.index("--env=HOME=")
+    assert flags.index("--env=GRADLE_USER_HOME=/gradle-cache") > flags.index(
+        "--env=GRADLE_USER_HOME="
+    )
+    assert flags[-2:] == [
+        "--env=ANDROID_USER_HOME=/home/build/.android",
+        "--env=ANDROID_SDK_HOME=/home/build",
+    ]
+
+
+def test_image_environment_sanitizer_never_clears_trusted_worker_paths(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "backend.builds.engine._docker",
+        lambda *args, **kwargs: "HOME\nGRADLE_USER_HOME\nANDROID_USER_HOME\nANDROID_SDK_HOME\nTEMP\n",
+    )
+    flags = _image_environment_flags("sha256:" + "a" * 64)
+    assert flags == ["--env=TEMP="]
+
+
+def test_gradle_dependency_preparation_is_controlled_and_final_build_is_offline() -> None:
+    restricted = _gradle_worker_script(":app:assembleRelease", "approved-maven", "marker")
+    assert restricted.count(":app:assembleRelease") == 2
+    assert "--offline --rerun-tasks :app:assembleRelease" in restricted
+    offline = _gradle_worker_script(":app:assembleDebug", "none", "marker")
+    assert offline.count(":app:assembleDebug") == 1
+    assert "--offline --rerun-tasks :app:assembleDebug" in offline
+
+
+def test_variant_must_match_gradle_generated_output_metadata(tmp_path: Path) -> None:
+    output = tmp_path / "app" / "outputs" / "apk" / "release"
+    output.mkdir(parents=True)
+    artifact = output / "app-release-unsigned.apk"
+    artifact.write_bytes(b"apk")
+    (output / "output-metadata.json").write_text(
+        json.dumps(
+            {
+                "variantName": "release",
+                "elements": [{"outputFile": "app-release-unsigned.apk"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    _verify_selected_variant(tmp_path, artifact, "release")
+    with pytest.raises(BuildEngineError, match="selected Gradle build variant"):
+        _verify_selected_variant(tmp_path, artifact, "debug")
+
+
+def test_production_metadata_must_match_analysis_and_cannot_be_unknown() -> None:
+    report = {
+        "application_id": "com.example.game",
+        "version_code": "4",
+        "version_name": "2.0",
+    }
+    expected = {"application_id": "com.example.game", "version_code": "4", "version_name": "2.0"}
+    _match_analysis_metadata(report, expected, require_all=True)
+    with pytest.raises(BuildEngineError, match="version code does not match"):
+        _match_analysis_metadata(report, {**expected, "version_code": "5"}, require_all=True)
+    with pytest.raises(BuildEngineError, match="is unknown"):
+        _match_analysis_metadata(report, {**expected, "version_name": None}, require_all=True)
+
+
 def test_source_tar_excludes_secrets_and_repository_git_configuration(tmp_path: Path) -> None:
     class Sink(BytesIO):
         data = b""
@@ -257,9 +338,14 @@ def test_trusted_validator_result_is_bound_to_artifact_and_cannot_mark_productio
     report = {
         "artifact_type": "apk",
         "application_id": "com.example.game",
+        "version_code": "4",
+        "version_name": "2.0",
         "signature_status": "signed",
         "certificate_sha256": "ab" * 32,
         "publishing_eligibility": "requires_review",
+        "native_library_compatibility": "no_native_libraries",
+        "bundletool_validation": "not_applicable",
+        "build_variant": "debug",
     }
     monkeypatch.setattr(
         "backend.builds.validation._run_cancellable",
@@ -271,3 +357,45 @@ def test_trusted_validator_result_is_bound_to_artifact_and_cannot_mark_productio
     report["publishing_eligibility"] = "production_ready"
     with pytest.raises(BuildEngineError, match="production-ready"):
         validate_with_trusted_tools(artifact, "apk")
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("version_code", None, "required application version metadata"),
+        ("version_name", "", "required application version metadata"),
+        ("build_variant", "debug", "selected variant"),
+        ("native_library_compatibility", "failed", "unsupported native library ABIs"),
+        ("bundletool_validation", "failed", "bundletool"),
+    ],
+)
+def test_trusted_validator_rejects_missing_or_incompatible_metadata(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    value,
+    message: str,
+) -> None:
+    artifact = tmp_path / "game.aab"
+    artifact.write_bytes(b"artifact")
+    monkeypatch.setattr(settings, "build_validator_image", "sha256:" + "a" * 64)
+    monkeypatch.setattr("backend.builds.validation.shutil.which", lambda name: "docker")
+    report = {
+        "artifact_type": "aab",
+        "application_id": "com.example.game",
+        "version_code": "4",
+        "version_name": "2.0",
+        "signature_status": "unsigned",
+        "certificate_sha256": None,
+        "publishing_eligibility": "ineligible",
+        "native_library_compatibility": "passed",
+        "bundletool_validation": "passed",
+        "build_variant": "release",
+    }
+    report[field] = value
+    monkeypatch.setattr(
+        "backend.builds.validation._run_cancellable",
+        lambda *args, **kwargs: (0, json.dumps(report)),
+    )
+    with pytest.raises(BuildEngineError, match=message):
+        validate_with_trusted_tools(artifact, "aab", expected_variant="release")
