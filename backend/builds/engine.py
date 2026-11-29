@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import queue
 import re
@@ -150,6 +151,10 @@ def _image_environment_flags(image: str) -> list[str]:
     )
     keep = {
         "PATH",
+        "HOME",
+        "GRADLE_USER_HOME",
+        "ANDROID_USER_HOME",
+        "ANDROID_SDK_HOME",
         "JAVA_HOME",
         "ANDROID_HOME",
         "ANDROID_SDK_ROOT",
@@ -164,6 +169,29 @@ def _image_environment_flags(image: str) -> list[str]:
         if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", item.strip()) and item.strip() not in keep
     }
     return [f"--env={key}=" for key in sorted(keys)]
+
+
+def _worker_container_environment_flags(image: str) -> list[str]:
+    """Sanitize inherited image variables first, then set trusted worker paths last."""
+    return [
+        *_image_environment_flags(image),
+        "--env=HOME=/home/build",
+        "--env=GRADLE_USER_HOME=/gradle-cache",
+        "--env=ANDROID_USER_HOME=/home/build/.android",
+        "--env=ANDROID_SDK_HOME=/home/build",
+    ]
+
+
+def _gradle_worker_script(task: str, network: str, finished_marker: str) -> str:
+    """Run an optional restricted-network cache warmup followed by an offline build."""
+    gradle = "/bin/sh ./gradlew --no-daemon --console=plain --max-workers=2"
+    prewarm = f"{gradle} {task}; " if network != "none" else ""
+    return (
+        f"set -eu; tar -xf - -C /workspace; cd /workspace; "
+        f"{prewarm}"
+        f"{gradle} --offline --rerun-tasks {task}; "
+        f"printf '\\n{finished_marker}\\n'; sleep 600"
+    )
 
 
 def stop_orphaned_builds(job_id: str) -> None:
@@ -347,6 +375,54 @@ def _artifact_output_paths(root: Path, module_path: str, artifact_type: str) -> 
     return sorted(candidates)
 
 
+def _verify_selected_variant(output_root: Path, artifact: Path, variant: str) -> None:
+    """Bind each artifact to Gradle's generated variant/output metadata."""
+    for metadata_path in output_root.rglob("output-metadata.json"):
+        if metadata_path.is_symlink() or not metadata_path.is_file():
+            continue
+        if metadata_path.stat().st_size > 1024 * 1024:
+            continue
+        try:
+            metadata_path.resolve().relative_to(output_root.resolve())
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+        if not isinstance(metadata, dict) or str(metadata.get("variantName", "")).casefold() != variant.casefold():
+            continue
+        outputs = metadata.get("elements", [])
+        if isinstance(outputs, list) and any(
+            isinstance(item, dict)
+            and Path(str(item.get("outputFile", ""))).name == artifact.name
+            for item in outputs
+        ):
+            return
+    raise BuildEngineError(
+        "artifact_validation", "Artifact could not be bound to the selected Gradle build variant."
+    )
+
+
+def _match_analysis_metadata(
+    validation: dict, expected: dict | None, *, require_all: bool = False
+) -> None:
+    """Require artifact identity/version to agree with the exact-commit analysis."""
+    expected = expected or {}
+    fields = ("application_id", "version_code", "version_name")
+    for field in fields:
+        value = expected.get(field)
+        if value in (None, "", "unknown"):
+            if require_all:
+                raise BuildEngineError(
+                    "artifact_validation",
+                    f"Production signing blocked because analyzed {field.replace('_', ' ')} is unknown.",
+                )
+            continue
+        if str(validation.get(field, "")).strip().casefold() != str(value).strip().casefold():
+            raise BuildEngineError(
+                "artifact_validation",
+                f"Artifact {field.replace('_', ' ')} does not match the exact-commit analysis.",
+            )
+
+
 def validate_artifact(
     path: Path, artifact_type: str, signed: bool, bundletool_validation: str = "not_applicable"
 ) -> dict:
@@ -441,6 +517,7 @@ def run_isolated_build(
     module_path: str,
     variant: str,
     artifact_type: str,
+    expected_metadata: dict | None,
     sign_release: bool,
     signing_profile: dict | None,
     on_line: Callable[[str], None],
@@ -486,11 +563,7 @@ def run_isolated_build(
     output_kind = "bundle" if artifact_type == "aab" else "apk"
     output_directory = f"/workspace/{module + '/' if module else ''}build/outputs/{output_kind}"
     finished_marker = f"__PLAYPUBLISH_BUILD_FINISHED_{uuid4().hex}__"
-    worker_script = (
-        f"set -eu; tar -xf - -C /workspace; cd /workspace; "
-        f"/bin/sh ./gradlew --no-daemon --console=plain --max-workers=2 {task}; "
-        f"printf '\\n{finished_marker}\\n'; sleep 600"
-    )
+    worker_script = _gradle_worker_script(task, network, finished_marker)
     create_args = [
         "create",
         "--pull=never",
@@ -516,11 +589,7 @@ def run_isolated_build(
         "/tmp:rw,nosuid,nodev,size=512m,uid=10001,gid=10001,mode=1777",
         "--mount",
         f"type=volume,source={volume},target=/gradle-cache",
-        "--env=HOME=/home/build",
-        "--env=GRADLE_USER_HOME=/gradle-cache",
-        "--env=ANDROID_USER_HOME=/home/build/.android",
-        "--env=ANDROID_SDK_HOME=/home/build",
-        *_image_environment_flags(image),
+        *_worker_container_environment_flags(image),
         "--entrypoint=/bin/sh",
         image,
         "-c",
@@ -726,6 +795,22 @@ def run_isolated_build(
                 raise BuildEngineError(
                     "resource_limit", "Build artifact exceeds the configured size limit."
                 )
+            from backend.builds.artifacts import store_immutable
+            from backend.builds.validation import validate_with_trusted_tools
+
+            _verify_selected_variant(copied_root, artifact, variant)
+            # Inspect the unsigned output before any release signing key is opened.
+            pre_sign_validation = validate_with_trusted_tools(
+                artifact,
+                artifact_type,
+                should_stop=should_stop,
+                expected_variant=variant,
+            )
+            _match_analysis_metadata(
+                pre_sign_validation,
+                expected_metadata,
+                require_all=bool(sign_release and signing_profile and not signing_profile.get("test_only")),
+            )
             if sign_release:
                 if not signing_profile:
                     raise BuildEngineError("signing", "An application signing profile is required.")
@@ -753,13 +838,16 @@ def run_isolated_build(
                 if stopped_reason:
                     raise BuildEngineError(stopped_reason, "Build stopped before signing.")
                 _sign_artifact(artifact, artifact_type, signing_profile, should_stop)
-            # Validation runs in an independent trusted image with only this artifact mounted.
-            from backend.builds.artifacts import store_immutable
-            from backend.builds.validation import validate_with_trusted_tools
-
             structural = validate_artifact(artifact, artifact_type, False)
-            validation = validate_with_trusted_tools(
-                artifact, artifact_type, should_stop=should_stop
+            validation = (
+                validate_with_trusted_tools(
+                    artifact,
+                    artifact_type,
+                    should_stop=should_stop,
+                    expected_variant=variant,
+                )
+                if sign_release
+                else pre_sign_validation
             )
             if sign_release and validation.get("signature_status") != "signed":
                 raise BuildEngineError(

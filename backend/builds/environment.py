@@ -10,6 +10,7 @@ import subprocess
 import tomllib
 from pathlib import Path
 
+from backend.builds.images import is_immutable_image_reference
 from backend.security.secrets import redact_secrets, strip_comments
 
 AGP_MIN_GRADLE = {
@@ -253,7 +254,7 @@ def detect_environment(project_files: dict[str, str] | None = None) -> dict:
 
 def _probe_worker_image(image: str) -> dict | None:
     docker = shutil.which("docker")
-    if not docker or not image or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@-]{0,255}", image):
+    if not docker or not is_immutable_image_reference(image):
         return None
     try:
         result = subprocess.run(

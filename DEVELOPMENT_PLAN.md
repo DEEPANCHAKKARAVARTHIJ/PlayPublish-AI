@@ -26,8 +26,9 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 | 1.1 | Test isolation, migrations, authentication, atomic workflow transitions, local-only defaults, URL/security hardening, CI validation | Merged to `main` at `c0b8a2e` (PR #1) |
 | 2 | GitHub integration and evidence-backed Android project analysis | Merged to `main` at `726bd5e` (PR #2) |
 | 3 | Isolated Android builds, signing boundary, AAB validation | Merged to `main` at `61fa849` (PR #3); real build acceptance remains unverified |
-| 3.1 | Build validation, immutable artifact storage, signing profiles and worker hardening | In progress on `phase-3.1-build-validation-hardening` |
-| 4 | Accurate store listing and ASO drafts | Planned |
+| 3.1 | Build validation, immutable artifact storage, signing profiles and worker hardening | Merged to `main` at `290d436` (PR #4); live Android build acceptance is still unverified |
+| 3.1 follow-up | Fix Android integration defects and make real acceptance manually runnable | In progress on `phase-3.1-integration-fixes` |
+| 4 | Evidence-backed AI store listing and ASO drafts | In progress on `phase-4-ai-store-listing-generator` |
 | 5 | Emulator capture and real gameplay assets | Planned |
 | 6 | Evidence-backed compliance preparation | Planned |
 | 7 | Play Developer API integration | Planned |
@@ -99,3 +100,22 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 - [ ] Run the private Animal Sound Safari build if a read-only repository token and approved build environment are available.
 - [x] Open Phase 3.1 PR #4 for review; do not merge without approval.
 - [x] Standard PR CI passed on commit `3413bc7` (run #30): backend tests, Ruff, Docker image builds, PostgreSQL integration, frontend production build, and Docker Compose smoke checks. The Android fixture integration job was skipped because its required repository variables are not configured; real build/signing acceptance remains open.
+
+### Phase 3.1 integration-fixes acceptance tracking
+
+- [x] Start from the Phase 3.1 merge `290d436`; accept both local Docker `sha256:<id>` values and registry digest references.
+- [x] Ensure inherited image environment clearing cannot override trusted worker home/cache/Android paths; rerun builds offline after optional restricted-network cache preparation.
+- [x] Add administrator-run toolchain wrapper provisioning with pinned base digest, toolchain lock hashing, exact version checks, and final image identity recording. No software is installed or SDK license accepted by this application.
+- [x] Validate required app ID/version metadata, variant identity and native-library/AAB compatibility before signing; production signing requires matching exact-commit analysis metadata.
+- [x] Make real Android acceptance manually runnable, emit explicit passed/failed/skipped summary, and retain generated APK/AAB plus JSON evidence without credentials.
+- [ ] Run the live Android integration job using approved fixture/image variables; none are configured in the current environment.
+- [x] Open targeted integration-fixes [PR #5](https://github.com/DEEPANCHAKKARAVARTHIJ/PlayPublish-AI/pull/5); leave it unmerged pending review.
+
+## Phase 4 acceptance tracking
+
+- [ ] Add a structured OpenAI Responses API adapter with explicit mock mode, spending limits, timeout/retry behavior, secret sanitization, and privacy-bounded prompts.
+- [ ] Persist evidence-backed game profiles, listing drafts/versions, localization, generation usage/cost, validation findings, and approval state.
+- [ ] Implement deterministic Google Play metadata and policy validation; keep generated text editable and unapproved until human confirmation.
+- [ ] Add the Store Listings dashboard, editor, preview, character counters, validation warnings, history, approval, and local export.
+- [ ] Run backend/Ruff/PostgreSQL/frontend/Docker CI and configured Android acceptance; the latter remains independently gated.
+- [ ] Create a separate Phase 4 PR and do not merge without approval.

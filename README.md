@@ -1,6 +1,6 @@
 # PlayPublish AI
 
-Local-first workspace for preparing Android game releases for Google Play. Phases 1, 1.1, 2 and 3 are merged to `main`; Phase 3 merged at `61fa849` (PR #3). Phase 3.1 hardens artifact storage and build validation on `phase-3.1-build-validation-hardening`. No real APK/AAB has yet been built through the application. The application does not install system software, accept SDK licenses, or publish to Google Play.
+Local-first workspace for preparing Android game releases for Google Play. Phases 1, 1.1, 2, 3 and 3.1 are merged to `main`; Phase 3.1 merged through PR #4 at `290d436`. Its standard CI passed, but the real Android integration job was skipped. No real APK/AAB has yet been built through the application. The application does not install system software, accept SDK licenses, or publish to Google Play.
 
 ## Requirements
 
@@ -79,7 +79,7 @@ npm run build
 
 CI additionally runs a PostgreSQL 16 migration/API integration test, Docker image builds, and Docker Compose startup/dashboard/health/login smoke checks. To run PostgreSQL integration locally, set `TEST_POSTGRES_URL` to a disposable test database. Tests use isolated databases and do not alter the configured application database.
 
-The real Android build acceptance job requires repository variables `ANDROID_FIXTURE_REPOSITORY`, `ANDROID_FIXTURE_COMMIT_SHA`, `ANDROID_TOOLCHAIN_IMAGE`, and `ANDROID_VALIDATOR_BASE`. It builds the worker/validator wrappers from digest-pinned pre-provisioned images and exercises live GitHub acquisition plus actual APK/AAB builds at the selected immutable commit. The job is skipped if those inputs are absent; this repository has not yet recorded a successful real build run.
+The real Android build acceptance job can be run manually with GitHub Actions `workflow_dispatch`; it requires approved repository variables `ANDROID_FIXTURE_REPOSITORY`, `ANDROID_FIXTURE_COMMIT_SHA`, `ANDROID_TOOLCHAIN_IMAGE`, and `ANDROID_VALIDATOR_BASE`. The administrator-provisioned toolchain workflow is described in [build-worker/README.md](build-worker/README.md). CI checks pinned image digests, builds wrappers, and exercises live GitHub acquisition plus actual APK/AAB builds at the selected immutable commit. Machine-readable reports and APK/AAB artifacts are retained for review without keys or credentials. The job is skipped if its approved inputs are absent; this repository has not yet recorded a successful real build run.
 
 ## Security and release boundary
 

@@ -16,7 +16,11 @@ from backend.settings import settings
 
 
 def validate_with_trusted_tools(
-    path: Path, artifact_type: str, timeout: int = 120, should_stop=None
+    path: Path,
+    artifact_type: str,
+    timeout: int = 120,
+    should_stop=None,
+    expected_variant: str = "debug",
 ) -> dict:
     image = settings.build_validator_image
     docker = shutil.which("docker")
@@ -53,6 +57,8 @@ def validate_with_trusted_tools(
         "/input/artifact",
         "--max-size-bytes",
         str(settings.max_build_artifact_mb * 1024 * 1024),
+        "--expected-variant",
+        expected_variant,
     ]
     env = {
         key: os.environ[key]
@@ -89,7 +95,16 @@ def validate_with_trusted_tools(
         raise BuildEngineError(
             "artifact_validation", "Trusted validator output did not match the artifact type."
         )
-    required_strings = ("application_id", "signature_status", "publishing_eligibility")
+    required_strings = (
+        "application_id",
+        "version_code",
+        "version_name",
+        "signature_status",
+        "publishing_eligibility",
+        "native_library_compatibility",
+        "bundletool_validation",
+        "build_variant",
+    )
     if any(key not in report for key in required_strings):
         raise BuildEngineError(
             "artifact_validation", "Trusted validator omitted required artifact evidence."
@@ -97,6 +112,29 @@ def validate_with_trusted_tools(
     if report["signature_status"] not in {"signed", "unsigned", "invalid", "unknown"}:
         raise BuildEngineError(
             "artifact_validation", "Trusted validator returned an invalid signature status."
+        )
+    if (
+        not isinstance(report["application_id"], str)
+        or not report["application_id"].strip()
+        or not str(report["version_code"]).isdigit()
+        or int(report["version_code"]) <= 0
+        or not isinstance(report["version_name"], str)
+        or not report["version_name"].strip()
+    ):
+        raise BuildEngineError(
+            "artifact_validation", "Trusted validator omitted required application version metadata."
+        )
+    if report["build_variant"].casefold() != expected_variant.casefold():
+        raise BuildEngineError(
+            "artifact_validation", "Artifact build variant does not match the selected variant."
+        )
+    if report["native_library_compatibility"] not in {"passed", "no_native_libraries"}:
+        raise BuildEngineError(
+            "artifact_validation", "Artifact contains unsupported native library ABIs."
+        )
+    if artifact_type == "aab" and report["bundletool_validation"] != "passed":
+        raise BuildEngineError(
+            "artifact_validation", "Android App Bundle compatibility was not verified by bundletool."
         )
     if report["signature_status"] == "signed" and not report.get("certificate_sha256"):
         raise BuildEngineError(

@@ -1,5 +1,7 @@
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from backend.builds.images import is_immutable_image_reference
 
 
 class Settings(BaseSettings):
@@ -17,21 +19,13 @@ class Settings(BaseSettings):
     analysis_timeout_seconds: int = Field(
         default=600, gt=30, le=3600, validation_alias="ANALYSIS_TIMEOUT_SECONDS"
     )
-    build_worker_image: str | None = Field(
-        default=None,
-        pattern=r"^(?:(?:[A-Za-z0-9][A-Za-z0-9._:/-]{0,180}@sha256:[0-9a-f]{64})|sha256:[0-9a-f]{64})?$",
-        validation_alias="BUILD_WORKER_IMAGE",
-    )
+    build_worker_image: str | None = Field(default=None, validation_alias="BUILD_WORKER_IMAGE")
     build_worker_network: str = Field(
         default="none",
         pattern=r"^(none|restricted:[A-Za-z0-9_.-]{1,60})$",
         validation_alias="BUILD_WORKER_NETWORK",
     )
-    build_validator_image: str | None = Field(
-        default=None,
-        pattern=r"^(?:(?:[A-Za-z0-9][A-Za-z0-9._:/-]{0,180}@sha256:[0-9a-f]{64})|sha256:[0-9a-f]{64})?$",
-        validation_alias="BUILD_VALIDATOR_IMAGE",
-    )
+    build_validator_image: str | None = Field(default=None, validation_alias="BUILD_VALIDATOR_IMAGE")
     build_worker_memory_mb: int = Field(
         default=4096, gt=512, le=32768, validation_alias="BUILD_WORKER_MEMORY_MB"
     )
@@ -60,6 +54,13 @@ class Settings(BaseSettings):
     signing_profile_dir: str = Field(
         default="artifacts/signing-profiles", validation_alias="SIGNING_PROFILE_DIR"
     )
+
+    @field_validator("build_worker_image", "build_validator_image")
+    @classmethod
+    def validate_immutable_images(cls, value: str | None) -> str | None:
+        if value and not is_immutable_image_reference(value):
+            raise ValueError("Container images must use a local sha256 image ID or registry digest")
+        return value
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 

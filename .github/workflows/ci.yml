@@ -1,5 +1,12 @@
 name: CI
 on:
+  workflow_dispatch:
+    inputs:
+      run_android_acceptance:
+        description: Run the real Android build acceptance job (requires approved repository variables)
+        required: false
+        type: boolean
+        default: true
   push:
     branches: [main, phase-1.1-foundation-hardening, phase-2-github-android-analyzer, phase-3-android-build-engine, phase-3.1-build-validation-hardening]
   pull_request:
@@ -83,13 +90,14 @@ jobs:
       - run: npm ci
       - run: npm run build
   android-build-integration:
-    if: vars.ANDROID_FIXTURE_REPOSITORY != '' && vars.ANDROID_FIXTURE_COMMIT_SHA != '' && vars.ANDROID_TOOLCHAIN_IMAGE != '' && vars.ANDROID_VALIDATOR_BASE != ''
+    if: (github.event_name != 'workflow_dispatch' || inputs.run_android_acceptance) && vars.ANDROID_FIXTURE_REPOSITORY != '' && vars.ANDROID_FIXTURE_COMMIT_SHA != '' && vars.ANDROID_TOOLCHAIN_IMAGE != '' && vars.ANDROID_VALIDATOR_BASE != ''
     runs-on: ubuntu-latest
     env:
       RUN_ANDROID_BUILD_INTEGRATION: "1"
       ANDROID_FIXTURE_REPOSITORY: ${{ vars.ANDROID_FIXTURE_REPOSITORY }}
       ANDROID_FIXTURE_COMMIT_SHA: ${{ vars.ANDROID_FIXTURE_COMMIT_SHA }}
       BUILD_WORKER_NETWORK: none
+      ANDROID_ACCEPTANCE_ARTIFACTS: ${{ runner.temp }}/android-build-acceptance
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -105,9 +113,54 @@ jobs:
           [[ "$ANDROID_TOOLCHAIN_IMAGE" =~ @sha256:[0-9a-f]{64}$ ]]
           [[ "$ANDROID_VALIDATOR_BASE" =~ @sha256:[0-9a-f]{64}$ ]]
           [[ "$ANDROID_FIXTURE_COMMIT_SHA" =~ ^[0-9a-f]{40}$ ]]
-          docker build --build-arg ANDROID_TOOLCHAIN_IMAGE="$ANDROID_TOOLCHAIN_IMAGE" -t playpublish-worker:ci build-worker
+          lock_hash=$(sha256sum build-worker/toolchain.lock | awk '{print $1}')
+          docker pull "$ANDROID_TOOLCHAIN_IMAGE"
+          docker image inspect --format '{{join .RepoDigests "\n"}}' "$ANDROID_TOOLCHAIN_IMAGE" | grep -Fqx "$ANDROID_TOOLCHAIN_IMAGE"
+          docker build --build-arg ANDROID_TOOLCHAIN_IMAGE="$ANDROID_TOOLCHAIN_IMAGE" --build-arg TOOLCHAIN_LOCK_SHA256="$lock_hash" -t playpublish-worker:ci build-worker
           docker build --build-arg ANDROID_VALIDATOR_BASE="$ANDROID_VALIDATOR_BASE" -t playpublish-validator:ci artifact-validator
           echo "BUILD_WORKER_IMAGE=$(docker image inspect --format '{{.Id}}' playpublish-worker:ci)" >> "$GITHUB_ENV"
           echo "BUILD_VALIDATOR_IMAGE=$(docker image inspect --format '{{.Id}}' playpublish-validator:ci)" >> "$GITHUB_ENV"
       - name: Run live GitHub, Docker, APK, AAB, signature and persistence acceptance
         run: python -m pytest -q backend/tests/integration/test_real_android_build.py
+      - name: Preserve APK/AAB artifacts and machine-readable reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-build-acceptance-${{ github.run_id }}
+          path: ${{ runner.temp }}/android-build-acceptance/
+          if-no-files-found: warn
+          retention-days: 14
+
+  android-acceptance-summary:
+    if: always()
+    needs: [android-build-integration]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Report real Android build acceptance status
+        env:
+          RESULT: ${{ needs.android-build-integration.result }}
+          CONFIGURED: ${{ vars.ANDROID_FIXTURE_REPOSITORY != '' && vars.ANDROID_FIXTURE_COMMIT_SHA != '' && vars.ANDROID_TOOLCHAIN_IMAGE != '' && vars.ANDROID_VALIDATOR_BASE != '' }}
+          MANUAL_ENABLED: ${{ github.event_name != 'workflow_dispatch' || inputs.run_android_acceptance }}
+        run: |
+          if [ "$RESULT" = success ]; then
+            status=PASSED
+            message='Real GitHub acquisition and Android APK/AAB acceptance completed.'
+          elif [ "$RESULT" = failure ] || [ "$RESULT" = cancelled ]; then
+            status=FAILED
+            message="Android acceptance job result: $RESULT. Review the job logs and retained artifacts."
+          else
+            status=SKIPPED
+            if [ "$MANUAL_ENABLED" != true ]; then
+              message='Manual workflow input disabled real Android acceptance.'
+            elif [ "$CONFIGURED" != true ]; then
+              message='Approved fixture/toolchain repository variables are missing; live Android acceptance was not run.'
+            else
+              message="Android acceptance job result: $RESULT."
+            fi
+          fi
+          {
+            echo "## Real Android build acceptance: $status"
+            echo
+            echo "$message"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "ANDROID_ACCEPTANCE_STATUS=$status" >> "$GITHUB_OUTPUT"

@@ -11,7 +11,13 @@ from sqlalchemy.orm import sessionmaker
 from backend.builds.engine import BuildEngineError, run_isolated_build, stop_orphaned_builds
 from backend.builds.environment import detect_environment
 from backend.builds.source import BuildSourceError, acquire_repository
-from backend.database.models import BuildArtifact, BuildJob, RepositoryConnection, SigningProfile
+from backend.database.models import (
+    AnalysisReport,
+    BuildArtifact,
+    BuildJob,
+    RepositoryConnection,
+    SigningProfile,
+)
 from backend.integrations.github import GitHubClient, GitHubError, configured_client
 from backend.settings import settings
 
@@ -184,6 +190,14 @@ def process_queued_build(
             if not job or job.worker_id != worker_id or job.status != "running":
                 return True
             connection = db.get(RepositoryConnection, job.repository_connection_id)
+            analysis = db.scalar(
+                select(AnalysisReport)
+                .where(
+                    AnalysisReport.application_id == job.application_id,
+                    AnalysisReport.commit_sha == job.commit_sha,
+                )
+                .order_by(AnalysisReport.created_at.desc())
+            )
             if job.cancel_requested:
                 job.status = "cancelled"
                 job.progress = "Cancelled before source acquisition"
@@ -205,6 +219,10 @@ def process_queued_build(
                 "sign_release": job.sign_release,
                 "commit_sha": job.commit_sha,
                 "signing_profile": None,
+                "expected_metadata": {
+                    key: (analysis.summary.get(key) or {}).get("value") if analysis else None
+                    for key in ("application_id", "version_code", "version_name")
+                },
             }
             if job.signing_profile_id:
                 profile = db.get(SigningProfile, job.signing_profile_id)
@@ -270,6 +288,7 @@ def process_queued_build(
             module_path=captured["module_path"],
             variant=captured["variant"],
             artifact_type=captured["artifact_type"],
+            expected_metadata=captured["expected_metadata"],
             sign_release=captured["sign_release"],
             signing_profile=captured["signing_profile"],
             on_line=on_line,

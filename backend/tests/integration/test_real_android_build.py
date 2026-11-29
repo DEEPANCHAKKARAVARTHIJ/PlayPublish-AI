@@ -7,6 +7,7 @@ This test intentionally uses real GitHub, Git, Docker, Gradle, Android tooling a
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import secrets
 import time
@@ -15,6 +16,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from backend.builds.images import is_immutable_image_reference
 from backend.main import create_app
 from backend.settings import settings
 
@@ -40,8 +42,10 @@ def test_real_public_android_repository_builds_validated_apk_and_aab(
     tmp_path: Path, monkeypatch
 ) -> None:
     fixture_url = os.environ["ANDROID_FIXTURE_REPOSITORY"]
-    assert settings.build_worker_image and "@sha256:" in settings.build_worker_image
-    assert settings.build_validator_image and "@sha256:" in settings.build_validator_image
+    assert is_immutable_image_reference(settings.build_worker_image)
+    assert is_immutable_image_reference(settings.build_validator_image)
+    artifact_output = Path(os.environ.get("ANDROID_ACCEPTANCE_ARTIFACTS", tmp_path / "acceptance"))
+    artifact_output.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("PLAYPUBLISH_TEST_STORE_PASS", secrets.token_urlsafe(24))
     monkeypatch.setenv("PLAYPUBLISH_TEST_KEY_PASS", secrets.token_urlsafe(24))
     monkeypatch.setattr(settings, "build_artifact_dir", str(tmp_path / "artifacts"))
@@ -88,7 +92,11 @@ def test_real_public_android_repository_builds_validated_apk_and_aab(
         )
         assert report_job["status"] == "completed", report_job
         sha = report_job["commit_sha"]
+        assert sha == os.environ["ANDROID_FIXTURE_COMMIT_SHA"]
         summary = report_job["report"]
+        (artifact_output / "analysis-report.json").write_text(
+            json.dumps({"commit_sha": sha, "report": summary}, indent=2), encoding="utf-8"
+        )
         modules = [item for item in summary["modules"] if item.get("kind") == "application"]
         assert modules, "Fixture must contain a statically detected Android application module"
         module = modules[0]
@@ -151,6 +159,13 @@ def test_real_public_android_repository_builds_validated_apk_and_aab(
             artifact = job["artifacts"][0]
             assert artifact["validation"]["structural_validation"] == "passed"
             assert artifact["validation"]["sha256"] == artifact["sha256"]
+            assert artifact["validation"]["build_variant"].casefold() == variant.casefold()
+            assert artifact["validation"]["native_library_compatibility"] in {
+                "passed",
+                "no_native_libraries",
+            }
+            if artifact_type == "aab":
+                assert artifact["validation"]["bundletool_validation"] == "passed"
             if signed:
                 assert artifact["signed"] is True
                 assert artifact["validation"]["signature_status"] == "signed"
@@ -165,6 +180,11 @@ def test_real_public_android_repository_builds_validated_apk_and_aab(
             )
             assert download.status_code == 200
             assert hashlib.sha256(download.content).hexdigest() == artifact["sha256"]
+            artifact_name = f"{artifact_type}-{variant}.{artifact_type}"
+            (artifact_output / artifact_name).write_bytes(download.content)
+            (artifact_output / f"{artifact_type}-{variant}-validation.json").write_text(
+                json.dumps(artifact["validation"], indent=2), encoding="utf-8"
+            )
             built.append(job["id"])
 
         # Exercise queued cancellation and retry after completing real build executions.
@@ -215,3 +235,23 @@ def test_real_public_android_repository_builds_validated_apk_and_aab(
         }
         history = client.get(f"/api/v1/applications/{app_id}/builds", headers=headers).json()
         assert all(job_id in {item["id"] for item in history} for job_id in built)
+        (artifact_output / "build-history.json").write_text(
+            json.dumps(history, indent=2), encoding="utf-8"
+        )
+        (artifact_output / "acceptance-result.json").write_text(
+            json.dumps(
+                {
+                    "status": "passed",
+                    "repository": fixture_url,
+                    "commit_sha": sha,
+                    "build_job_ids": built,
+                    "artifact_sha256": {
+                        path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+                        for path in set(artifact_output.glob("*.apk"))
+                        | set(artifact_output.glob("*.aab"))
+                    },
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )

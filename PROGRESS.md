@@ -42,7 +42,7 @@ Phase 3 merged into `main` through PR #3 at `61fa849`. CI passed backend, Postgr
 
 ## Phase 3.1 - Build Engine Validation and Hardening
 
-Implementation is underway on `phase-3.1-build-validation-hardening`.
+Phase 3.1 merged into `main` through PR #4 at `290d436`. Its standard CI passed; the real Android integration job was skipped.
 
 - Artifact paths now include application ID, build-job ID and SHA-256. Writes use atomic exclusive creation, downloads recheck the stored SHA-256, symlink traversal is rejected, a storage quota is enforced, and expired/orphan artifacts are cleaned at worker startup.
 - Gradle dependency caches are scoped to the application and exact commit. Worker ownership is checked before terminal writes, source acquisition polls cancellation and deadlines, and artifact output is size-checked before transfer from the build container.
@@ -54,7 +54,7 @@ Implementation is underway on `phase-3.1-build-validation-hardening`.
 - Local validation: `python -m pytest -q` - 45 passed, 3 skipped; Ruff and Python compilation passed. The skips are the live Android integration (tooling/images not configured), PostgreSQL service test (CI-only), and Windows symlink privilege test. One existing Starlette/httpx deprecation warning remains.
 - Initial PR CI found the validator script's missing executable bit; this was fixed. GitHub Actions run #30 then passed backend tests (46 passed, 2 skipped), Ruff, Docker image builds, PostgreSQL integration, frontend production build and Docker Compose smoke. The Android fixture integration job was skipped because the required repository variables are not configured.
 - Still incomplete: signing and validator images have not been run against real artifacts. No Docker daemon, pre-provisioned Android SDK image, trusted validator image or `GITHUB_TOKEN` is configured locally. No actual fixture or private repository build has run. No software was installed and no SDK licenses were accepted.
-- PR #4 is open for review: https://github.com/DEEPANCHAKKARAVARTHIJ/PlayPublish-AI/pull/4. Standard CI is green, but real-build and signing acceptance are incomplete.
+- Phase 3.1 is merged, but real-build and signing acceptance are incomplete.
 
 ### Security boundaries
 
@@ -62,3 +62,15 @@ Implementation is underway on `phase-3.1-build-validation-hardening`.
 - Outbound requests target `https://api.github.com` only. Repository paths/refs are validated, redirects are disabled, and unsafe symlinks/paths are skipped.
 - Analysis retrieves bounded text files only into an automatically cleaned temporary directory. It does not run repository scripts, Gradle, Git hooks, builds, or binaries.
 - Reports are static evidence, not proof of runtime data practices or Google Play compliance. Inferred and unresolved values require human verification.
+
+## Phase 3.1 integration fixes
+
+Work is underway on `phase-3.1-integration-fixes`. It fixes local Docker image ID handling and environment precedence, adds restricted-network dependency cache preparation followed by offline builds, requires complete artifact identity/version/variant checks before production signing, and requires native ABI/AAB validation. It also adds manual workflow dispatch, an explicit passed/failed/skipped summary, reviewable APK/AAB and JSON evidence upload, and administrator-controlled toolchain provisioning with digest and lock-hash checks.
+
+- Pull request #5 is open for review: https://github.com/DEEPANCHAKKARAVARTHIJ/PlayPublish-AI/pull/5.
+
+- Live Android acceptance is blocked in this environment: Docker is unavailable and the approved fixture/toolchain repository variables are not configured. No software was installed and no SDK terms were accepted. The real build is not marked passed.
+
+## Phase 4 - AI Store Listing and ASO Generator
+
+Phase 4 is on the separate branch `phase-4-ai-store-listing-generator`, based on merged main. It does not make Android build acceptance complete. No OpenAI API key is configured locally, so any local generation tests use explicitly labeled mock mode; a live Animal Sound Safari listing requires an API key and confirmed game information.
