@@ -53,7 +53,9 @@ class WorkflowRun(Base):
     )
     application: Mapped[Application] = relationship(back_populates="workflows")
     steps: Mapped[list["WorkflowStep"]] = relationship(
-        back_populates="run", cascade="all, delete-orphan"
+        back_populates="run",
+        cascade="all, delete-orphan",
+        order_by="(WorkflowStep.order_index, WorkflowStep.id)",
     )
     approvals: Mapped[list["Approval"]] = relationship(
         back_populates="run", cascade="all, delete-orphan"
@@ -69,6 +71,7 @@ class WorkflowStep(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
     workflow_id: Mapped[str] = mapped_column(ForeignKey("workflow_runs.id"), nullable=False)
+    order_index: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     name: Mapped[str] = mapped_column(String(80), nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
     output: Mapped[dict | None] = mapped_column(JSON)

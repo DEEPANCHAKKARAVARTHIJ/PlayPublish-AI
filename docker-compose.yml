@@ -4,16 +4,19 @@ services:
       context: .
       dockerfile: backend/Dockerfile
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     environment:
       DATABASE_URL: sqlite:////data/playpublish.db
       CORS_ORIGINS: http://localhost:5173,http://localhost:8080
+      APP_USERNAME: ${APP_USERNAME:-developer}
+      APP_PASSWORD: ${APP_PASSWORD:?Set APP_PASSWORD in .env before using Docker Compose}
+      APP_AUTH_SECRET: ${APP_AUTH_SECRET:?Set APP_AUTH_SECRET in .env before using Docker Compose}
     volumes:
       - playpublish-data:/data
   dashboard:
     build: ./frontend
     ports:
-      - "8080:80"
+      - "127.0.0.1:8080:80"
     depends_on:
       - api
 volumes:
