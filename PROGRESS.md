@@ -52,8 +52,9 @@ Implementation is underway on `phase-3.1-build-validation-hardening`.
 - Added a worker image wrapper and toolchain health checks that require an administrator-provisioned digest-pinned base. The project will not install SDK packages or accept SDK licenses.
 - Added artifact, integrity, quota, symlink, invalid archive and Gradle task tests.
 - Local validation: `python -m pytest -q` - 45 passed, 3 skipped; Ruff and Python compilation passed. The skips are the live Android integration (tooling/images not configured), PostgreSQL service test (CI-only), and Windows symlink privilege test. One existing Starlette/httpx deprecation warning remains.
+- Initial PR #4 CI: backend tests passed (46 passed, 2 skipped); PostgreSQL integration, frontend production build, and Docker Compose smoke passed. Ruff failed because the validator script's shebang file was missing its executable bit; that is fixed in the current branch update. The Android fixture integration job was skipped because the required repository variables are not configured. The initial run did not report the Docker image build steps as passed, so Docker image validation is still outstanding.
 - Still incomplete: signing and validator images have not been run against real artifacts. No Docker daemon, pre-provisioned Android SDK image, trusted validator image or `GITHUB_TOKEN` is configured locally. No actual fixture or private repository build has run. No software was installed and no SDK licenses were accepted.
-- No Phase 3.1 PR has been created; real-build and signing acceptance are incomplete.
+- PR #4 is open for review: https://github.com/DEEPANCHAKKARAVARTHIJ/PlayPublish-AI/pull/4. Real-build and signing acceptance are incomplete, and the corrected CI rerun is pending.
 
 ### Security boundaries
 

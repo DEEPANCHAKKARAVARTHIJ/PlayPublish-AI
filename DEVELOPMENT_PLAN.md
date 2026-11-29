@@ -97,4 +97,5 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 - [ ] Verify keystore import, signing, APK/AAB signatures and expected-certificate matching with a disposable key in the real Android fixture build.
 - [ ] Supply approved worker and validator images, run an actual fixture APK and AAB build, and validate source-streaming/cancellation end to end. Docker, SDK and configured images are not available locally.
 - [ ] Run the private Animal Sound Safari build if a read-only repository token and approved build environment are available.
-- [ ] Run full Phase 3.1 CI and create the pull request; do not merge without approval.
+- [x] Open Phase 3.1 PR #4 for review; do not merge without approval.
+- [ ] Get a green full CI run. Initial PR CI passed backend tests, PostgreSQL integration, frontend production build, and Docker Compose smoke checks; Ruff failed on the validator script's missing executable bit. The Android fixture integration job was skipped because its required repository variables are not configured.
