@@ -150,7 +150,7 @@ class ExpectedCertificate(BaseModel):
 
 class ListingGenerate(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    locale: str = Field(default="en-US", pattern=r"^[a-z]{2}(?:-[A-Z]{2})?$", max_length=16)
+    locale: str = Field(default="en-US", pattern=r"^(en-US|en-GB|hi-IN|ta-IN|es-ES|fr-FR)$", max_length=16)
 
 
 class GameFact(BaseModel):
@@ -178,3 +178,9 @@ class ListingEdit(BaseModel):
     feature_highlights: list[str] = Field(max_length=20)
     screenshot_captions: list[str] = Field(max_length=20)
     localization_draft: dict[str, dict[str, str]] = Field(default_factory=dict)
+
+
+class ListingApprovalRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    content_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    acknowledge_warnings: bool = False

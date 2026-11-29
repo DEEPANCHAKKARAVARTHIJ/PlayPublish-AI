@@ -8,10 +8,19 @@ on:
         type: boolean
         default: true
   push:
-    branches: [main, phase-1.1-foundation-hardening, phase-2-github-android-analyzer, phase-3-android-build-engine, phase-3.1-build-validation-hardening, phase-4-ai-store-listing-generator]
+    branches: ["**"]
   pull_request:
     branches: [main]
 jobs:
+  actionlint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+      - name: Validate GitHub Actions workflows
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
   backend:
     runs-on: ubuntu-latest
     steps:
@@ -58,7 +67,7 @@ jobs:
       - name: Wait for health API and authenticate
         run: |
           api_ready=false
-          for attempt in $(seq 1 40); do
+          for _ in $(seq 1 40); do
             if curl --silent --show-error --fail http://127.0.0.1:8000/api/v1/health; then
               api_ready=true
               break
@@ -88,7 +97,27 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
+      - run: npm test
       - run: npm run build
+  required-checks:
+    if: always()
+    needs: [actionlint, backend, postgres, frontend, compose-smoke]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail if any standard validation job is missing, skipped or failed
+        env:
+          ACTIONLINT_RESULT: ${{ needs.actionlint.result }}
+          BACKEND_RESULT: ${{ needs.backend.result }}
+          POSTGRES_RESULT: ${{ needs.postgres.result }}
+          FRONTEND_RESULT: ${{ needs.frontend.result }}
+          COMPOSE_RESULT: ${{ needs.compose-smoke.result }}
+        run: |
+          for result in "$ACTIONLINT_RESULT" "$BACKEND_RESULT" "$POSTGRES_RESULT" "$FRONTEND_RESULT" "$COMPOSE_RESULT"; do
+            if [ "$result" != success ]; then
+              echo "A required CI job did not pass: $result"
+              exit 1
+            fi
+          done
   android-build-integration:
     if: (github.event_name != 'workflow_dispatch' || inputs.run_android_acceptance) && vars.ANDROID_FIXTURE_REPOSITORY != '' && vars.ANDROID_FIXTURE_COMMIT_SHA != '' && vars.ANDROID_TOOLCHAIN_IMAGE != '' && vars.ANDROID_VALIDATOR_BASE != ''
     runs-on: ubuntu-latest
@@ -97,7 +126,6 @@ jobs:
       ANDROID_FIXTURE_REPOSITORY: ${{ vars.ANDROID_FIXTURE_REPOSITORY }}
       ANDROID_FIXTURE_COMMIT_SHA: ${{ vars.ANDROID_FIXTURE_COMMIT_SHA }}
       BUILD_WORKER_NETWORK: none
-      ANDROID_ACCEPTANCE_ARTIFACTS: ${{ runner.temp }}/android-build-acceptance
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -121,6 +149,8 @@ jobs:
           echo "BUILD_WORKER_IMAGE=$(docker image inspect --format '{{.Id}}' playpublish-worker:ci)" >> "$GITHUB_ENV"
           echo "BUILD_VALIDATOR_IMAGE=$(docker image inspect --format '{{.Id}}' playpublish-validator:ci)" >> "$GITHUB_ENV"
       - name: Run live GitHub, Docker, APK, AAB, signature and persistence acceptance
+        env:
+          ANDROID_ACCEPTANCE_ARTIFACTS: ${{ runner.temp }}/android-build-acceptance
         run: python -m pytest -q backend/tests/integration/test_real_android_build.py
       - name: Preserve APK/AAB artifacts and machine-readable reports
         if: always()

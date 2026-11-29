@@ -1,3 +1,6 @@
+import json
+import math
+
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -21,6 +24,7 @@ class Settings(BaseSettings):
     ai_monthly_budget_usd: float = Field(default=5.0, gt=0, le=10000, validation_alias="AI_MONTHLY_BUDGET_USD")
     ai_input_price_per_million_usd: float = Field(default=0.10, ge=0, le=10000, validation_alias="AI_INPUT_PRICE_PER_MILLION_USD")
     ai_output_price_per_million_usd: float = Field(default=0.50, ge=0, le=10000, validation_alias="AI_OUTPUT_PRICE_PER_MILLION_USD")
+    ai_model_pricing_json: str = Field(default="{}", max_length=4000, validation_alias="AI_MODEL_PRICING_JSON")
     github_timeout_seconds: int = Field(default=12, gt=0, le=60)
     max_repository_size_mb: int = Field(default=250, gt=0, le=2048)
     max_analysis_files: int = Field(default=2500, gt=0, le=10000)
@@ -69,6 +73,24 @@ class Settings(BaseSettings):
     def validate_immutable_images(cls, value: str | None) -> str | None:
         if value and not is_immutable_image_reference(value):
             raise ValueError("Container images must use a local sha256 image ID or registry digest")
+        return value
+
+    @field_validator("ai_model_pricing_json")
+    @classmethod
+    def validate_model_pricing(cls, value: str) -> str:
+        try:
+            pricing = json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise ValueError("AI_MODEL_PRICING_JSON must contain a JSON object") from exc
+        if not isinstance(pricing, dict) or len(pricing) > 50:
+            raise ValueError("AI_MODEL_PRICING_JSON must map model names to price objects")
+        for model, prices in pricing.items():
+            if not isinstance(model, str) or not model or not isinstance(prices, dict):
+                raise ValueError("AI model price entries must be JSON objects keyed by model name")
+            for key in ("input", "output"):
+                amount = prices.get(key)
+                if not isinstance(amount, (int, float)) or not math.isfinite(amount) or amount < 0 or amount > 10000:
+                    raise ValueError("AI model input/output prices must be finite non-negative numbers")
         return value
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")

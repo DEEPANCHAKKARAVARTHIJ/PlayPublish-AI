@@ -1,5 +1,6 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from threading import Event
 from types import SimpleNamespace
 
@@ -14,12 +15,14 @@ from backend.database.models import (
     AIUsageRecord,
     AnalysisJob,
     AnalysisReport,
+    GameProfile,
     RepositoryConnection,
     StoreListingDraft,
 )
 from backend.listings import (
     ListingContent,
     confirmed_facts,
+    estimate_generation_cost,
     generate_openai,
     mock_listing,
     sanitize_listing,
@@ -84,16 +87,30 @@ def test_profile_confirmation_mock_generation_edit_approval_and_persistence(clie
     })
     assert edited.status_code == 200
     assert edited.json()["content"]["short_description"] == "Listen, learn, and choose animal sounds"
-    approved = client.post(base + f"/versions/{version_id}/approve", headers=headers)
+    stale_approval = client.post(base + f"/versions/{version_id}/approve", headers=headers, json={
+        "content_sha256": result["version"]["content_sha256"], "acknowledge_warnings": True,
+    })
+    assert stale_approval.status_code == 409
+    unacknowledged = client.post(base + f"/versions/{version_id}/approve", headers=headers, json={
+        "content_sha256": edited.json()["content_sha256"], "acknowledge_warnings": False,
+    })
+    assert unacknowledged.status_code == 409
+    approved = client.post(base + f"/versions/{version_id}/approve", headers=headers, json={
+        "content_sha256": edited.json()["content_sha256"], "acknowledge_warnings": True,
+    })
     assert approved.status_code == 200
     assert approved.json()["approved"] is True
     assert approved.json()["approved_by"] == "developer"
     assert client.put(base + f"/versions/{version_id}", headers=headers, json=edited.json()["content"]).status_code == 409
+    new_version = client.post(base + f"/versions/{version_id}/new-version", headers=headers, json=edited.json()["content"])
+    assert new_version.status_code == 201
+    assert new_version.json()["version_number"] == 2
+    assert new_version.json()["approved"] is False
     exported = client.get(base + f"/versions/{version_id}/export", headers=headers)
     assert exported.status_code == 200
     assert exported.json()["published"] is False
     history = client.get(base, headers=headers).json()
-    assert history["drafts"][0]["versions"][0]["id"] == version_id
+    assert [item["id"] for item in history["drafts"][0]["versions"]] == [new_version.json()["id"], version_id]
 
 
 def test_verified_fact_cannot_be_set_by_client(client, headers):
@@ -101,6 +118,19 @@ def test_verified_fact_cannot_be_set_by_client(client, headers):
     response = client.put(f"/api/v1/applications/{app['id']}/store-listing/profile", headers=headers,
                           json={"facts": {"genre": {"value": "Puzzle", "status": "verified"}}})
     assert response.status_code == 422
+
+
+def test_confirmed_feature_values_use_typed_enumerations(client, headers):
+    app = _application(client, headers)
+    base = f"/api/v1/applications/{app['id']}/store-listing/profile"
+    invalid = client.put(base, headers=headers, json={"facts": {
+        "advertisements": {"value": "sometimes maybe", "status": "user_confirmed"},
+    }})
+    assert invalid.status_code == 422
+    valid = client.put(base, headers=headers, json={"facts": {
+        "advertisements": {"value": "absent", "status": "user_confirmed"},
+    }})
+    assert valid.status_code == 200
 
 
 def test_new_analysis_commit_invalidates_old_confirmations_and_rebinds_draft_source(client, headers):
@@ -111,6 +141,7 @@ def test_new_analysis_commit_invalidates_old_confirmations_and_rebinds_draft_sou
         "application_name": {"value": "Game Name", "status": "user_confirmed"},
         "genre": {"value": "Educational quiz", "status": "user_confirmed"},
     }})
+    older = client.post(base + "/generate", headers=headers, json={"locale": "en-US"}).json()["version"]
     with client.app.state.session_factory() as db:
         connection = RepositoryConnection(
             application_id=app["id"], owner="example", repository="animal-safari",
@@ -130,7 +161,24 @@ def test_new_analysis_commit_invalidates_old_confirmations_and_rebinds_draft_sou
     refreshed = client.get(base + "/profile", headers=headers).json()
     assert refreshed["source_commit_sha"] == "a" * 40
     assert refreshed["facts"]["genre"]["status"] == "inferred"
-    client.post(base + "/generate", headers=headers, json={"locale": "en-US"})
+    forged_update = client.put(base + "/profile", headers=headers, json={"facts": {
+        "application_name": {"value": "Forged title", "status": "user_confirmed"},
+    }})
+    assert forged_update.json()["facts"]["application_name"]["value"] == "Game Name"
+    assert forged_update.json()["facts"]["application_name"]["status"] == "verified"
+    client.put(base + "/profile", headers=headers, json={"facts": {
+        "genre": {"value": "Educational quiz", "status": "user_confirmed"},
+    }})
+    newer_response = client.post(base + "/generate", headers=headers, json={"locale": "en-US"})
+    assert newer_response.status_code == 201
+    newer = newer_response.json()["version"]
+    older_export = client.get(base + f"/versions/{older['id']}/export", headers=headers).json()
+    newer_export = client.get(base + f"/versions/{newer['id']}/export", headers=headers).json()
+    assert older_export["source_commit_sha"] is None
+    assert older_export["version"]["content_sha256"] == older["content_sha256"]
+    assert newer_export["source_commit_sha"] == "a" * 40
+    assert newer_export["analysis_report_id"] == newer["analysis_report_id"]
+    assert newer_export["version"]["confirmed_facts_snapshot"]["genre"]["status"] == "user_confirmed"
     with client.app.state.session_factory() as db:
         draft = db.scalar(select(StoreListingDraft).where(StoreListingDraft.application_id == app["id"]))
         assert draft.source_commit_sha == "a" * 40
@@ -262,6 +310,7 @@ def test_openai_structured_response_uses_only_confirmed_facts(monkeypatch):
     assert (input_tokens, output_tokens) == (88, 144)
     assert captured["client"]["timeout"] == settings.ai_timeout_seconds
     assert captured["request"]["model"] == settings.openai_model
+    assert captured["request"]["store"] is False
     assert "private source" not in request_json
     assert "server-only-api-key" not in request_json
     assert "confirmed_game_facts" in request_json
@@ -272,6 +321,102 @@ def test_openai_structured_response_uses_only_confirmed_facts(monkeypatch):
 def test_openai_invalid_structured_output_is_rejected():
     with pytest.raises(ValidationError):
         ListingContent.model_validate({"title": "missing required fields"})
+
+
+def test_openai_strict_schema_has_explicit_localization_properties():
+    from openai.lib._pydantic import to_strict_json_schema
+
+    from backend.listings import OpenAIListingContent
+
+    schema = to_strict_json_schema(OpenAIListingContent)
+    localized = schema["$defs"]["StructuredLocalizations"]
+    assert localized["additionalProperties"] is False
+    assert set(localized["properties"]) == {"en_US", "en_GB", "hi_IN", "ta_IN", "es_ES", "fr_FR"}
+
+
+def test_openai_incomplete_and_refusal_outputs_are_reported(monkeypatch):
+    import openai
+
+    class FakeResponses:
+        response = None
+
+        def parse(self, **_):
+            return self.response
+
+    responses = FakeResponses()
+
+    class FakeOpenAI:
+        def __init__(self, **_):
+            self.responses = responses
+
+    monkeypatch.setattr(openai, "OpenAI", FakeOpenAI)
+    monkeypatch.setattr(settings, "openai_api_key", SecretStr("server-only-api-key"))
+    responses.response = SimpleNamespace(status="incomplete", output_parsed=None, output=[], usage=None)
+    with pytest.raises(RuntimeError, match="incomplete"):
+        generate_openai({"application_name": "Fixture Game"}, "en-US")
+    responses.response = SimpleNamespace(status="completed", output_parsed=None,
+                                         output=[SimpleNamespace(refusal="refused")], usage=None)
+    with pytest.raises(RuntimeError, match="refused"):
+        generate_openai({"application_name": "Fixture Game"}, "en-US")
+
+
+def test_generation_idempotency_returns_the_same_version(client, headers):
+    app = _application(client, headers)
+    base = f"/api/v1/applications/{app['id']}/store-listing"
+    client.put(base + "/profile", headers=headers, json={"facts": {
+        "application_name": {"value": "Idempotent Game", "status": "user_confirmed"},
+    }})
+    request_headers = {**headers, "Idempotency-Key": "same-user-request-1"}
+    first = client.post(base + "/generate", headers=request_headers, json={"locale": "en-US"})
+    second = client.post(base + "/generate", headers=request_headers, json={"locale": "en-US"})
+    assert first.status_code == second.status_code == 201
+    assert first.json()["version"]["id"] == second.json()["version"]["id"]
+    assert first.json()["job"]["id"] == second.json()["job"]["id"]
+    conflict = client.post(base + "/generate", headers=request_headers, json={"locale": "en-GB"})
+    assert conflict.status_code == 409
+
+
+def test_mock_generation_does_not_label_english_as_other_languages(client, headers):
+    app = _application(client, headers)
+    base = f"/api/v1/applications/{app['id']}/store-listing"
+    client.put(base + "/profile", headers=headers, json={"facts": {
+        "application_name": {"value": "Localized Game", "status": "user_confirmed"},
+    }})
+    response = client.post(base + "/generate", headers=headers, json={"locale": "ta-IN"})
+    assert response.status_code == 422
+
+
+def test_abandoned_generation_reservation_is_settled_once(client, headers):
+    app = _application(client, headers)
+    base = f"/api/v1/applications/{app['id']}/store-listing"
+    client.get(base + "/profile", headers=headers)
+    month_key = datetime.now(UTC).strftime("%Y-%m")
+    with client.app.state.session_factory() as db:
+        profile = db.scalar(select(GameProfile).where(GameProfile.application_id == app["id"]))
+        db.add(AIUsageMonth(month=month_key, reserved_usd=0.02, spent_usd=0.0))
+        job = AIGenerationJob(
+            application_id=app["id"], profile_id=profile.id, model="fixture-model", mode="openai",
+            prompt_version="1.0", status="running", reservation_usd=0.02,
+            reservation_month=month_key, reservation_owner="worker-lease",
+            reservation_expires_at=datetime.now(UTC) - timedelta(minutes=2),
+        )
+        db.add(job); db.commit(); job_id = job.id
+    client.get(base, headers=headers)
+    client.get(base, headers=headers)
+    with client.app.state.session_factory() as db:
+        job = db.get(AIGenerationJob, job_id)
+        month = db.get(AIUsageMonth, month_key)
+        records = list(db.scalars(select(AIUsageRecord).where(AIUsageRecord.job_id == job_id)))
+        assert job.status == "failed"
+        assert job.cost_is_estimate is True
+        assert month.reserved_usd == 0
+        assert month.spent_usd == pytest.approx(0.02)
+        assert len(records) == 1
+
+
+def test_model_specific_price_overrides_are_used(monkeypatch):
+    monkeypatch.setattr(settings, "ai_model_pricing_json", '{"fixture":{"input":2.0,"output":4.0}}')
+    assert estimate_generation_cost(1000, 500, "fixture") == pytest.approx(0.004)
 
 
 def test_monthly_budget_rejects_before_provider_call(client, headers, monkeypatch):
@@ -285,6 +430,7 @@ def test_monthly_budget_rejects_before_provider_call(client, headers, monkeypatc
     monkeypatch.setattr(settings, "ai_monthly_budget_usd", 0.001)
     monkeypatch.setattr(settings, "ai_input_price_per_million_usd", 1.0)
     monkeypatch.setattr(settings, "ai_output_price_per_million_usd", 1.0)
+    monkeypatch.setattr(settings, "ai_max_retries", 0)
     response = client.post(base + "/generate", headers=headers, json={"locale": "en-US"})
     assert response.status_code == 429
     assert "Monthly" in response.json()["detail"]
@@ -302,6 +448,7 @@ def test_concurrent_monthly_budget_reservations_are_atomic(client, headers, monk
     monkeypatch.setattr(settings, "openai_api_key", SecretStr("test-only-key"))
     monkeypatch.setattr(settings, "ai_input_price_per_million_usd", 15.0)
     monkeypatch.setattr(settings, "ai_output_price_per_million_usd", 1.0)
+    monkeypatch.setattr(settings, "ai_max_retries", 0)
     serialized_size = len(json.dumps({"locale": "en-US", "confirmed_game_facts": {"application_name": "Animal Sound Safari"}}, ensure_ascii=False))
     reservation = (serialized_size * 15.0 + 3000 * 1.0) / 1_000_000
     monkeypatch.setattr(settings, "ai_monthly_budget_usd", reservation * 1.1)
@@ -351,6 +498,7 @@ def test_openai_usage_and_cost_are_persisted_for_successful_generation(client, h
     monkeypatch.setattr(settings, "openai_api_key", SecretStr("test-only-key"))
     monkeypatch.setattr(settings, "ai_input_price_per_million_usd", 10.0)
     monkeypatch.setattr(settings, "ai_output_price_per_million_usd", 20.0)
+    monkeypatch.setattr(settings, "ai_max_retries", 0)
     monkeypatch.setattr(routes, "generate_openai", lambda *_: (
         mock_listing({"application_name": {"value": "Animal Sound Safari", "status": "user_confirmed"},
                       "gameplay_mechanics": {"value": "Match animal sounds", "status": "user_confirmed"}}), 100, 200,
@@ -361,7 +509,8 @@ def test_openai_usage_and_cost_are_persisted_for_successful_generation(client, h
     assert job_json["input_tokens"] == 100
     assert job_json["output_tokens"] == 200
     assert job_json["cost_usd"] == pytest.approx(0.005)
-    assert job_json["cost_is_estimate"] is False
+    assert job_json["cost_is_estimate"] is True
+    assert job_json["usage_reported"] is True
     with client.app.state.session_factory() as db:
         job = db.get(AIGenerationJob, job_json["id"])
         usage = db.scalar(select(AIUsageRecord).where(AIUsageRecord.job_id == job.id))
