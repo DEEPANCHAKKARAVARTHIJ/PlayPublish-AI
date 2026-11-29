@@ -41,5 +41,5 @@ Phase 1 is available on `main` at commit `0fef206`. The dashboard, FastAPI servi
 ### GitHub
 
 - Branch: `phase-1.1-foundation-hardening`
-- Pull request: pending creation after local validation and push.
+- Pull request: [#1 — Phase 1.1: Harden local foundation](https://github.com/DEEPANCHAKKARAVARTHIJ/PlayPublish-AI/pull/1)
 - Merge status: not merged.

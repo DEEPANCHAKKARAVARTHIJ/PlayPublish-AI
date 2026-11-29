@@ -23,7 +23,7 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 | Phase | Scope | Status |
 | --- | --- | --- |
 | 1 | Architecture, backend foundation, persistence, dashboard shell, local development, workflow model, CI, mock publishing path | On `main` at `0fef206` |
-| 1.1 | Test isolation, migrations, authentication, atomic workflow transitions, local-only defaults, URL/security hardening, CI validation | Implemented on `phase-1.1-foundation-hardening`; PR pending |
+| 1.1 | Test isolation, migrations, authentication, atomic workflow transitions, local-only defaults, URL/security hardening, CI validation | PR #1 open; awaiting review |
 | 2 | GitHub integration and evidence-backed Android project analysis | Planned after Phase 1.1 is reviewed and merged |
 | 3 | Isolated Android builds, signing boundary, AAB validation | Planned |
 | 4 | Accurate store listing and ASO drafts | Planned |
@@ -60,4 +60,4 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 - [x] Git and Docker ignore rules exclude credentials, signing material, databases, and private artifacts
 - [x] CI runs tests, Ruff, `npm ci`, frontend build, and Docker builds
 - [x] Workflow steps have explicit persisted order
-- [ ] Open Phase 1.1 pull request and await review; do not merge
+- [x] Open Phase 1.1 pull request #1; awaiting review; do not merge
