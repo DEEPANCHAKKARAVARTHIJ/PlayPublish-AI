@@ -22,6 +22,7 @@ def create_app(
     auth_password: str | None = None,
     auth_secret: str | None = None,
     start_analysis_worker: bool = True,
+    start_build_worker: bool | None = None,
 ) -> FastAPI:
     resolved_database_url = database_url or settings.database_url
     resolved_username = auth_username or settings.auth_username
@@ -33,6 +34,7 @@ def create_app(
     )
     auth_values = (resolved_username, resolved_password, resolved_secret)
     local_auth = LocalAuth(*auth_values) if all(auth_values) else None
+    run_build_worker = start_analysis_worker if start_build_worker is None else start_build_worker
     database_engine = make_engine(resolved_database_url)
 
     @asynccontextmanager
@@ -48,17 +50,24 @@ def create_app(
         config.set_main_option("sqlalchemy.url", resolved_database_url.replace("%", "%%"))
         command.upgrade(config, "head")
         from backend.workers.analysis import AnalysisWorker
+        from backend.workers.builds import BuildWorker
 
         if start_analysis_worker:
             worker = AnalysisWorker(application.state.session_factory)
             application.state.analysis_worker = worker
             worker.start()
+        if run_build_worker:
+            build_worker = BuildWorker(application.state.session_factory)
+            application.state.build_worker = build_worker
+            build_worker.start()
         yield
+        if getattr(application.state, "build_worker", None):
+            application.state.build_worker.stop()
         if getattr(application.state, "analysis_worker", None):
             application.state.analysis_worker.stop()
         database_engine.dispose()
 
-    application = FastAPI(title="PlayPublish AI", version="0.1.1", lifespan=lifespan)
+    application = FastAPI(title="PlayPublish AI", version="0.2.0", lifespan=lifespan)
     application.state.auth = local_auth
     application.state.database_url = resolved_database_url
     application.state.engine = database_engine

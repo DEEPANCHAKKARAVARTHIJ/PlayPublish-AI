@@ -7,6 +7,10 @@
 **/.ruff_cache
 **/node_modules
 **/dist
+**/.gradle
+**/build
+**/*.apk
+**/*.aab
 **/*.db
 **/*.sqlite
 **/*.sqlite3

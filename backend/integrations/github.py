@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from urllib.parse import quote
 
 import httpx
 
 from backend.settings import settings
+
+_CACHE_LOCK = threading.Lock()
+_CACHE: OrderedDict[str, tuple[float, dict]] = OrderedDict()
+_CACHE_TTL_SECONDS = 20
+_CACHE_LIMIT = 512
 
 
 class GitHubError(RuntimeError):
@@ -42,6 +50,17 @@ class GitHubClient:
         headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
+        token_scope = hashlib.sha256((self.token or "public").encode()).hexdigest()[:16]
+        cache_key = json.dumps([token_scope, path, params], sort_keys=True, separators=(",", ":"))
+        now = time.monotonic()
+        with _CACHE_LOCK:
+            cached = _CACHE.get(cache_key)
+            if cached and cached[0] > now:
+                _CACHE.move_to_end(cache_key)
+                return json.loads(json.dumps(cached[1]))
+            if cached:
+                _CACHE.pop(cache_key, None)
+        rate_limited = False
         for attempt in range(3):
             try:
                 with (
@@ -53,12 +72,24 @@ class GitHubClient:
                     ) as client,
                     client.stream("GET", path, params=params, headers=headers) as response,
                 ):
-                    if response.status_code in (429, 500, 502, 503, 504) and attempt < 2:
-                        retry = response.headers.get("Retry-After", "0.2")
+                    remaining = response.headers.get("X-RateLimit-Remaining")
+                    rate_limited = response.status_code == 429 or (
+                        response.status_code == 403 and remaining == "0"
+                    )
+                    if (rate_limited or response.status_code in (500, 502, 503, 504)) and attempt < 2:
+                        retry = response.headers.get("Retry-After")
+                        reset = response.headers.get("X-RateLimit-Reset")
                         try:
-                            time.sleep(min(float(retry), 2.0))
+                            delay = float(retry) if retry is not None else 0.2 * (attempt + 1)
+                            if rate_limited and reset and retry is None:
+                                delay = max(0.0, float(reset) - time.time())
                         except ValueError:
-                            time.sleep(0.2 * (attempt + 1))
+                            delay = 0.2 * (attempt + 1)
+                        time.sleep(min(max(delay, 0.1), 2.0))
+                        continue
+                    if rate_limited:
+                        raise GitHubError(429, "GitHub API rate limit reached; retry after a short wait")
+                    if response.status_code in (500, 502, 503, 504) and attempt < 2:
                         continue
                     if response.status_code >= 400:
                         message = (
@@ -83,7 +114,13 @@ class GitHubClient:
                 time.sleep(0.2 * (attempt + 1))
                 continue
             try:
-                return json.loads(body)
+                parsed = json.loads(body)
+                with _CACHE_LOCK:
+                    _CACHE[cache_key] = (time.monotonic() + _CACHE_TTL_SECONDS, parsed)
+                    _CACHE.move_to_end(cache_key)
+                    while len(_CACHE) > _CACHE_LIMIT:
+                        _CACHE.popitem(last=False)
+                return json.loads(json.dumps(parsed))
             except (json.JSONDecodeError, UnicodeDecodeError) as exc:
                 raise GitHubError(502, "GitHub returned an invalid response") from exc
         raise GitHubError(502, "GitHub is temporarily unavailable")
