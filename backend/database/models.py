@@ -558,3 +558,137 @@ class AssetApproval(Base):
     approved_by: Mapped[str] = mapped_column(String(120), nullable=False)
     sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class ComplianceReport(Base):
+    """Immutable evidence and questionnaire snapshot for one app/commit review."""
+
+    __tablename__ = "compliance_reports"
+    __table_args__ = (
+        Index("ix_compliance_report_app_commit", "application_id", "commit_sha", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
+    commit_sha: Mapped[str | None] = mapped_column(String(40))
+    build_artifact_sha256: Mapped[str | None] = mapped_column(String(64))
+    analysis_report_id: Mapped[str | None] = mapped_column(ForeignKey("analysis_reports.id"))
+    confirmed_facts_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    evidence_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    readiness: Mapped[str] = mapped_column(String(40), nullable=False, default="not_started")
+    readiness_details: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    created_by: Mapped[str] = mapped_column(String(120), nullable=False)
+
+
+class PolicySource(Base):
+    __tablename__ = "policy_sources"
+    __table_args__ = (UniqueConstraint("url", "retrieved_date", name="uq_policy_source_retrieval"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    url: Mapped[str] = mapped_column(String(1000), nullable=False)
+    title: Mapped[str] = mapped_column(String(300), nullable=False)
+    retrieved_date: Mapped[str] = mapped_column(String(10), nullable=False)
+    policy_version: Mapped[str | None] = mapped_column(String(100))
+    summary: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class ComplianceChildRecord:
+    """Shared columns for separately persisted questionnaire and disclosure records."""
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="draft")
+    updated_by: Mapped[str] = mapped_column(String(120), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+
+
+class ComplianceEvidenceSnapshot(Base):
+    __tablename__ = "compliance_evidence_snapshots"
+    __table_args__ = (Index("ix_compliance_evidence_report", "report_id"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    report_id: Mapped[str] = mapped_column(ForeignKey("compliance_reports.id"), nullable=False)
+    category: Mapped[str] = mapped_column(String(64), nullable=False)
+    value: Mapped[str] = mapped_column(Text, nullable=False)
+    source_file: Mapped[str | None] = mapped_column(String(1024))
+    evidence: Mapped[str] = mapped_column(Text, nullable=False)
+    confidence: Mapped[str] = mapped_column(String(16), nullable=False)
+    verification_status: Mapped[str] = mapped_column(String(24), nullable=False)
+
+
+class ComplianceFindingRecord(Base):
+    __tablename__ = "compliance_finding_records"
+    __table_args__ = (Index("ix_compliance_finding_report", "report_id"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    report_id: Mapped[str] = mapped_column(ForeignKey("compliance_reports.id"), nullable=False)
+    code: Mapped[str] = mapped_column(String(64), nullable=False)
+    severity: Mapped[str] = mapped_column(String(16), nullable=False)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    evidence: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+
+
+class DeveloperConfirmation(Base):
+    __tablename__ = "developer_confirmations"
+    __table_args__ = (UniqueConstraint("report_id", "fact_key", name="uq_compliance_confirmation_fact"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    report_id: Mapped[str] = mapped_column(ForeignKey("compliance_reports.id"), nullable=False)
+    fact_key: Mapped[str] = mapped_column(String(120), nullable=False)
+    value: Mapped[dict] = mapped_column(JSON, nullable=False)
+    confirmed_by: Mapped[str] = mapped_column(String(120), nullable=False)
+    confirmed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class ComplianceApproval(Base):
+    __tablename__ = "compliance_approvals"
+    __table_args__ = (UniqueConstraint("report_id", name="uq_compliance_approval_report"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    report_id: Mapped[str] = mapped_column(ForeignKey("compliance_reports.id"), nullable=False)
+    evidence_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    approved_by: Mapped[str] = mapped_column(String(120), nullable=False)
+    approved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class DataSafetyDraft(Base, ComplianceChildRecord):
+    __tablename__ = "data_safety_drafts"
+    __table_args__ = (UniqueConstraint("report_id", name="uq_data_safety_report"),)
+    report_id: Mapped[str] = mapped_column(ForeignKey("compliance_reports.id"), nullable=False)
+
+
+class PrivacyPolicyVersion(Base, ComplianceChildRecord):
+    __tablename__ = "privacy_policy_versions"
+    __table_args__ = (UniqueConstraint("report_id", "version_number", name="uq_privacy_policy_version"),)
+    report_id: Mapped[str] = mapped_column(ForeignKey("compliance_reports.id"), nullable=False)
+    version_number: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    content_markdown: Mapped[str] = mapped_column(Text, nullable=False, default="")
+
+
+class TargetAudienceQuestionnaire(Base, ComplianceChildRecord):
+    __tablename__ = "target_audience_questionnaires"
+    __table_args__ = (UniqueConstraint("report_id", name="uq_target_audience_report"),)
+    report_id: Mapped[str] = mapped_column(ForeignKey("compliance_reports.id"), nullable=False)
+
+
+class ContentRatingDraft(Base, ComplianceChildRecord):
+    __tablename__ = "content_rating_drafts"
+    __table_args__ = (UniqueConstraint("report_id", name="uq_content_rating_report"),)
+    report_id: Mapped[str] = mapped_column(ForeignKey("compliance_reports.id"), nullable=False)
+
+
+class AppAccessDeclaration(Base, ComplianceChildRecord):
+    __tablename__ = "app_access_declarations"
+    __table_args__ = (UniqueConstraint("report_id", name="uq_app_access_report"),)
+    report_id: Mapped[str] = mapped_column(ForeignKey("compliance_reports.id"), nullable=False)
+
+
+class SdkDisclosureRecord(Base, ComplianceChildRecord):
+    __tablename__ = "sdk_disclosure_records"
+    __table_args__ = (UniqueConstraint("report_id", "sdk_name", name="uq_sdk_disclosure"),)
+    report_id: Mapped[str] = mapped_column(ForeignKey("compliance_reports.id"), nullable=False)
+    sdk_name: Mapped[str] = mapped_column(String(200), nullable=False)
+
+
+class DataCollectionDeclaration(Base, ComplianceChildRecord):
+    __tablename__ = "data_collection_declarations"
+    __table_args__ = (UniqueConstraint("report_id", "data_category", name="uq_data_collection_declaration"),)
+    report_id: Mapped[str] = mapped_column(ForeignKey("compliance_reports.id"), nullable=False)
+    data_category: Mapped[str] = mapped_column(String(100), nullable=False)
+

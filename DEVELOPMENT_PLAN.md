@@ -30,8 +30,8 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 | 3.1 follow-up | Fix Android integration defects and make real acceptance manually runnable | Merged to `main` at `6f1a15e` (PR #5); live acceptance remains unverified |
 | 4 | Evidence-backed AI store listing and ASO drafts | Merged to `main` through PR #6 at `0749d29`; stabilization in progress on `phase-4-stabilization` |
 | 4 stabilization | CI and Phase 4 correctness/security fixes | Merged to `main` at `bdaf91c` (PR #7) |
-| 5 | Emulator capture and creative assets | In progress on `phase-5-creative-assets-generator`; deterministic image pipeline and workspace are implemented, live capture remains gated |
-| 6 | Evidence-backed compliance preparation | Planned |
+| 5 | Emulator capture and creative assets | Merged through PR #8 at `920c40b`; live capture remains gated, with targeted capture safety fixes on Phase 6 branch |
+| 6 | Evidence-backed compliance preparation | In progress on `phase-6-compliance-agent`; deterministic and structured OpenAI draft paths implemented, live provider call remains unverified |
 | 7 | Play Developer API integration | Planned |
 | 8 | Play Console browser assistance for unsupported flows | Planned |
 | 9 | Durable orchestration, retries, recovery, cost controls | Planned |
@@ -149,7 +149,27 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 - [ ] Run live ADB installation, capture, crash/navigation, cancellation and safe-cleanup acceptance. This machine has no configured Android emulator or trusted APK.
 - [ ] Prepare Animal Sound Safari scenarios only after actual APK screens can be inspected; required screen existence cannot be verified in this environment.
 - [ ] Improve heuristic text clipping/safe-margin validation and verify localized rendering with appropriately licensed multilingual fonts. No font files are bundled.
-- Google Play asset sizing is validated against [official Play Console preview asset requirements](https://support.google.com/googleplay/android-developer/answer/9866151?hl=en): icon 512×512 PNG (1 MiB limit), feature graphic 1024×500, and technical validation is not policy approval.
+- Google Play asset sizing is validated against [official Play Console preview asset requirements](https://support.google.com/googleplay/android-developer/answer/9866151?hl=en): icon 512Ã—512 PNG (1 MiB limit), feature graphic 1024Ã—500, and technical validation is not policy approval.
 - [x] Local validation: backend 97 passed / 3 skipped; Ruff; frontend 6 passed; frontend production build; migration startup tests; `git diff --check`.
 - [ ] PostgreSQL, Docker image/Compose, and actionlint checks are pending feature-branch GitHub Actions; those tools/services are not configured locally.
 - [ ] Live emulator/Animal Sound Safari acceptance remains pending a trusted APK and connected emulator. No gameplay screenshots were fabricated.
+
+## Phase 6 compliance preparation (in progress)
+
+- [x] Branch starts from merged main `920c40b` after the user confirmed Phase 5 should be retained and closed the revert PR.
+- [x] Add versioned compliance reports bound to the app, latest analyzed commit/report, optional build-artifact SHA-256, owner facts and evidence snapshot.
+- [x] Add persistence for policy sources, Data Safety, target audience, content rating, app access, SDK disclosures, policy versions, confirmations, findings, snapshots and internal approvals.
+- [x] Add evidence-first readiness states and preserve unknown data practices; a missing SDK/network indicator never generates a "no data collected" answer.
+- [x] Add editable privacy policy drafts, placeholders for unconfirmed developer/data practices, safe URL reachability checks, and JSON/Markdown/plain-text/HTML report exports.
+- [x] Add target audience, child-directed/mixed audience, content-rating, advertising, app access/login, reviewer guidance, account lifecycle and other declaration draft fields. Animal Sound Safari requires explicit owner age confirmation.
+- [x] Add compliance workspace with evidence, questionnaires, developer confirmations, privacy policy versions, readiness gaps and official policy references.
+- [x] Reject credentials in compliance questionnaire and confirmation payloads; internal approval is session-derived and bound to evidence fingerprint.
+- [x] Protect external policy URL checking with HTTPS-only URLs, public DNS address validation, pinned public-IP connections, TLS hostname verification, no redirects, bounded timeouts and 1 MB response limits.
+- [x] Ensure gameplay capture only occurs when Android activity inspection confirms the target application is foreground; allow verified gameplay capture as a marketing design source; retain separate records for identical capture bytes.
+- [ ] Finish durable background capture workers, device-level capture leases, recovery, and release-specific asset approval/export before claiming all Phase 5 audit findings are closed.
+- [x] Add mock and structured OpenAI recommendation modes. Only owner-confirmed facts are sent, citations must reference supplied fact keys, AI text stays inferred/unverified, idempotency is enforced, and existing generation budget reservations and usage tables are reused.
+- [ ] Verify a live OpenAI compliance call with an approved API key. Current provider tests use a fake client and no live key was configured.
+- [ ] Run full backend/frontend/PG/Docker/Compose/actionlint validation and feature-branch CI.
+- [ ] Test one real Android game analysis and persist a representative compliance report; no local/live owner-source credentials or APK acceptance has been supplied in this turn.
+- [ ] Phase 6 PR not yet created; no Google Play requests or submissions are made.
+

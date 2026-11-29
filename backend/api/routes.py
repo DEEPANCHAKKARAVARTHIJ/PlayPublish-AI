@@ -9,6 +9,7 @@ import tempfile
 import zipfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, UploadFile, status
 from fastapi.responses import FileResponse, StreamingResponse
@@ -145,6 +146,12 @@ def _asset_json(record: AssetVersion, db: Session | None = None) -> dict:
             "findings": findings}
 
 
+def _target_app_foreground(activity_dump: str, package_name: str) -> bool:
+    foreground = [line for line in activity_dump.splitlines()
+                  if "topResumedActivity" in line or "mResumedActivity" in line]
+    return bool(foreground and any(package_name in line for line in foreground))
+
+
 @router.get("/applications/{application_id}/assets/templates")
 def creative_templates(application_id: str, db: Session = Depends(get_db), _: str = Depends(current_user)) -> dict:
     _application(db, application_id)
@@ -178,7 +185,7 @@ def save_screenshot_scenario(application_id: str, payload: dict,
         if kind == "wait":
             seconds = action.get("seconds")
             if not isinstance(seconds, int) or not 0 <= seconds <= 30:
-                raise HTTPException(status_code=422, detail="Wait duration must be 0–30 seconds")
+                raise HTTPException(status_code=422, detail="Wait duration must be 0â€“30 seconds")
             wait_total += seconds
             clean.append({"type": kind, "seconds": seconds})
         elif kind == "tap":
@@ -195,7 +202,7 @@ def save_screenshot_scenario(application_id: str, payload: dict,
         elif kind == "verify_screen":
             text = action.get("text")
             if not isinstance(text, str) or not text.strip() or len(text) > 200:
-                raise HTTPException(status_code=422, detail="Screen verification requires 1–200 characters")
+                raise HTTPException(status_code=422, detail="Screen verification requires 1â€“200 characters")
             clean.append({"type": kind, "text": text})
         else:
             clean.append({"type": kind})
@@ -246,11 +253,12 @@ async def upload_creative_source(application_id: str, file: UploadFile,
                           {"origin": "user-upload", "original_filename": Path(file.filename or "image").name[:160]})
 
 
-def _persist_asset(db: Session, application_id: str, kind: str, data: bytes, provenance: dict) -> dict:
+def _persist_asset(db: Session, application_id: str, kind: str, data: bytes, provenance: dict,
+                   preserve_provenance: bool = False) -> dict:
     digest = checksum(data)
     duplicate = db.scalar(select(AssetVersion).where(AssetVersion.application_id == application_id,
         AssetVersion.sha256 == digest).limit(1))
-    if duplicate:
+    if duplicate and not preserve_provenance:
         db.add(AssetValidationFinding(asset_version_id=duplicate.id, code="duplicate-content",
             severity="warning", details="Another generation request produced identical SHA-256 content."))
         db.commit()
@@ -259,7 +267,8 @@ def _persist_asset(db: Session, application_id: str, kind: str, data: bytes, pro
     reject_symlink_components(configured)
     base = configured.resolve()
     base.mkdir(parents=True, exist_ok=True)
-    name = f"{application_id}/{digest}.png"
+    suffix = f"-{uuid4().hex}" if duplicate or preserve_provenance else ""
+    name = f"{application_id}/{digest}{suffix}.png"
     target = (base / name).resolve()
     if not target.is_relative_to(base):
         raise HTTPException(status_code=422, detail="Unsafe asset path")
@@ -309,9 +318,10 @@ def generate_creative_asset(application_id: str, payload: dict,
     source_id = payload.get("source_asset_id")
     if source_id:
         source_record = db.scalar(select(AssetVersion).where(AssetVersion.id == source_id,
-            AssetVersion.application_id == application_id, AssetVersion.kind == "user-source"))
+            AssetVersion.application_id == application_id,
+            AssetVersion.kind.in_(["user-source", "actual-gameplay-capture"])))
         if source_record is None:
-            raise HTTPException(status_code=404, detail="User-provided source image not found")
+            raise HTTPException(status_code=404, detail="Verified source artwork or gameplay capture not found")
         source_path = _asset_path(source_record)
         if not source_path.is_file() or hashlib.sha256(source_path.read_bytes()).hexdigest() != source_record.sha256:
             raise HTTPException(status_code=409, detail="Source image integrity check failed")
@@ -325,6 +335,7 @@ def generate_creative_asset(application_id: str, payload: dict,
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     record_json = _persist_asset(db, application_id, kind, output,
         {"origin": "deterministic-local-render", "template": template, "source_asset_id": source_id,
+         "source_provenance": (source_record.provenance if source_id else None),
          "caption_locale": locale, "font_scale": font_scale,
          "licensed_font_configured": bool(settings.creative_font_path), "capture_type": "marketing-design-only"})
     record = db.get(AssetVersion, record_json["id"])
@@ -466,6 +477,9 @@ def run_screenshot_capture(application_id: str, payload: dict,
                     raise RuntimeError("Expected screen text was not found")
                 adb_run("shell", "rm", "-f", "/sdcard/playpublish-window.xml", timeout=5)
             elif kind == "capture":
+                activity_dump = adb_run("shell", "dumpsys", "activity", "activities", timeout=12)
+                if not _target_app_foreground(activity_dump, expected_package):
+                    raise RuntimeError("The target application is not verified in the foreground; capture was withheld")
                 data = adb_run("exec-out", "screencap", "-p", timeout=15, binary=True)
                 if not data or len(data) > 12 * 1024 * 1024:
                     raise RuntimeError("Screenshot was empty or exceeded 12 MiB")
@@ -474,7 +488,8 @@ def run_screenshot_capture(application_id: str, payload: dict,
                 asset = _persist_asset(db, application_id, "actual-gameplay-capture", data,
                     {"origin": "selected-adb-device", "apk_sha256": artifact.sha256,
                      "source_commit_sha": build.commit_sha, "device_profile": capture.device_profile,
-                     "scenario_id": scenario.id, "capture_type": "actual-device-screenshot"})
+                     "scenario_id": scenario.id, "capture_type": "actual-device-screenshot"},
+                    preserve_provenance=True)
                 asset_record = db.get(AssetVersion, asset["id"])
                 for finding in validation["findings"]:
                     db.add(AssetValidationFinding(asset_version_id=asset_record.id, **finding))
@@ -2300,3 +2315,4 @@ def export_store_listing(
             "content_sha256": version.content_sha256,
             "version": _listing_version_json(version, list(db.scalars(select(ListingValidationFinding).where(ListingValidationFinding.version_id == version.id)))),
             "published": False}
+

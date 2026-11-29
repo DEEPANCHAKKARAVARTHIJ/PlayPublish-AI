@@ -1,14 +1,14 @@
 # Progress
 
-## Phase 1 — Foundation
+## Phase 1 â€” Foundation
 
 Phase 1 is available on `main`. It introduced the FastAPI service, SQLite persistence, dashboard shell, and a mock preparation workflow. The mock workflow does not build/sign artifacts, contact Google Play, or publish.
 
-## Phase 1.1 — Foundation Hardening
+## Phase 1.1 â€” Foundation Hardening
 
 Phase 1.1 was reviewed and merged into `main` at `c0b8a2e` (PR #1). It added isolated test databases, Alembic migrations, PostgreSQL driver support, local authentication, atomic approvals, loopback defaults, strict GitHub URL validation, secret ignore rules, Ruff/CI, and ordered workflow steps.
 
-## Phase 2 — GitHub Integration and Android Project Analyzer
+## Phase 2 â€” GitHub Integration and Android Project Analyzer
 
 Phase 2 was reviewed and merged into `main` at `726bd5e` (PR #2). Its feature-branch CI passed backend and PostgreSQL tests, Ruff, frontend production build, Docker image builds, and Docker Compose smoke checks.
 
@@ -86,17 +86,32 @@ The Phase 4 audit found six failed Actions runs and correctness gaps. Stabilizat
 
 Local validation: `python -m pytest -q` passed (82 passed, 3 skipped); Ruff passed; `npm ci` passed with zero reported vulnerabilities; frontend tests passed (5); frontend production build passed; actionlint passed for `.github/workflows/ci.yml`; `git diff --check` passed. GitHub Actions run #43 and #45 passed actionlint, backend tests/Ruff, both Docker image builds, PostgreSQL integration, frontend tests/build, Compose smoke, and the required-check aggregator. The real Android integration job was explicitly skipped because approved fixture/toolchain variables are not configured; that is not a passing Android build test. No OpenAI API key is configured, so live generation remains unverified. No Google Play submission occurred. Phase 4 stabilization merged through [PR #7](https://github.com/DEEPANCHAKKARAVARTHIJ/PlayPublish-AI/pull/7) at `bdaf91c`.
 
-## Phase 5 — Creative Assets Generator
+## Phase 5 â€” Creative Assets Generator
 
-Phase 5 work is in progress on `phase-5-creative-assets-generator`, based on `main` at `bdaf91c`.
+Phase 5 merged into `main` through PR #8 at commit `920c40b`. Its GitHub Actions standard checks passed. The real Android build and live ADB capture remain unverified because the configured fixture, trusted worker images, APK and emulator were unavailable.
 
 - Corrected the Phase 4 status to reflect PR #7 merge. Added Phase 4 follow-up protections: provider reservation ownership guards conditional completion/failure settlement, immutable profile/commit/report snapshots are captured before provider invocation, historical provenance defaults to unverified, listing versions allocate through an atomic database counter, and feature claims use typed feature values. API retry reservation is charged conservatively when provider usage is unknown.
 - Added an Alembic migration for asset and capture workflow records and listing version/provenance fields.
-- Added deterministic Pillow rendering for 512×512 icons, 1024×500 feature graphics, and phone/tablet/marketing image canvases with six selectable templates. Source uploads are kept distinct from generated decorated assets.
+- Added deterministic Pillow rendering for 512Ã—512 icons, 1024Ã—500 feature graphics, and phone/tablet/marketing image canvases with six selectable templates. Source uploads are kept distinct from generated decorated assets.
 - Added bounded raster decoding, path-contained and quota-bounded SHA-256 artifact storage, verification on download, technical image checks, and checksum-bound approval. The dashboard supports source uploads, deterministic assets, scenario editing, explicit device/APK selection, gallery, downloads, approval, and ZIP export.
 - Added bounded structured scenario actions, exact APK checksum/build ownership checks, validator-bound package identity, explicit ADB device targeting, package installation/path verification, real `screencap` capture, verification by UI hierarchy text, timeout, cooperative cancellation, process liveness checks, and cleanup of the fixed UI dump path. No arbitrary shell command can be submitted. A selected APK is not uninstalled, and unrelated apps are not changed.
 - Emulator execution has not been live-tested here because no emulator/ADB device and trusted APK are configured. Animal Sound Safari scenario steps are not invented; game screens must be inspected on a real build first. Text margin/clipping checks and licensed multilingual font configuration remain limited. Generated design canvases are never labeled gameplay.
-- Asset output shapes and limits follow [official Play Console preview asset requirements](https://support.google.com/googleplay/android-developer/answer/9866151?hl=en): Play icons use 512×512 32-bit PNG up to 1 MiB, feature graphics use opaque 1024×500 PNG/JPEG, and screenshots have bounded dimensions and ratios. Technical checks do not imply Play policy approval. No request was sent to Google Play.
-- Local Python 3.13 validation: `py -3.13 -m pytest -q` passed 97 tests with 3 skips; Ruff passed; frontend Vitest passed 6 tests and `npm run build` passed; `git diff --check` passed. Migrations 0001–0007 are exercised by app startup tests. The three backend skips are the configured PostgreSQL integration, live Android build acceptance, and Windows-only symlink privilege case.
+- Asset output shapes and limits follow [official Play Console preview asset requirements](https://support.google.com/googleplay/android-developer/answer/9866151?hl=en): Play icons use 512Ã—512 32-bit PNG up to 1 MiB, feature graphics use opaque 1024Ã—500 PNG/JPEG, and screenshots have bounded dimensions and ratios. Technical checks do not imply Play policy approval. No request was sent to Google Play.
+- Local Python 3.13 validation: `py -3.13 -m pytest -q` passed 97 tests with 3 skips; Ruff passed; frontend Vitest passed 6 tests and `npm run build` passed; `git diff --check` passed. Migrations 0001â€“0007 are exercised by app startup tests. The three backend skips are the configured PostgreSQL integration, live Android build acceptance, and Windows-only symlink privilege case.
 - PostgreSQL, Docker image/Compose validation, and actionlint could not run locally: `TEST_POSTGRES_URL`, Docker CLI, and actionlint are unavailable. They remain required in the feature branch Actions checks. No emulator or APK fixture is configured, so live capture was not run.
 - Local generated design examples are under `artifacts/creative-assets/examples/`; these are deterministic design samples, not gameplay screenshots. No published Play assets or Google Play request was made.
+
+## Phase 6 â€” Compliance and Privacy Policy Agent
+
+Phase 6 implementation is underway on `phase-6-compliance-agent`, based on the merged Phase 5 main. A draft revert PR was closed by the user, confirming Phase 5 should be retained. No PR has been created or merged for Phase 6.
+
+- Added persistent evidence-bound compliance reports, questionnaire records, policy source records, policy versions, confirmations, findings and approval records through Alembic migration `20261129_0008`.
+- Added authenticated report creation/history/retrieval, evidence snapshots, Data Safety and SDK disclosure drafts, target audience and content rating forms, app access declarations, owner confirmation, privacy policy versioning, internal approval, URL checks and report exports.
+- Readiness remains blocked on missing evidence, developer confirmations, audience review, questionnaire completeness, policy hosting and unknown data practices. No absence-based â€œno data collectedâ€ answer is generated.
+- Policy sources currently recorded: [User Data and Data safety](https://support.google.com/googleplay/android-developer/answer/10144311?hl=en), [Data Safety form guidance](https://support.google.com/googleplay/android-developer/answer/10787469?hl=en), [Families Policies](https://support.google.com/googleplay/android-developer/answer/9893335?hl=en), [Target audience and app content](https://support.google.com/googleplay/android-developer/answer/9867159?hl=en), [Content rating requirements](https://support.google.com/googleplay/android-developer/answer/9859655?hl=en), [Prepare your app for review](https://support.google.com/googleplay/android-developer/answer/9859455?hl=en), and [App account deletion requirements](https://support.google.com/googleplay/android-developer/answer/13327111?hl=en). Retrieved 2026-11-29; these pages do not publish a version identifier, so the stored version field is unset.
+- Protected policy URL checks require HTTPS, reject private/local DNS results, pin the connection to checked public IPs, retain TLS hostname validation, stop at redirects and limit time/body size.
+- Target-app foreground verification is now required before each screenshot; identical screenshot bytes can retain separate capture provenance; actual gameplay captures can be source layers for marketing assets.
+- Validation so far: compliance-focused backend tests passed 4; compliance + creative asset suites passed 16; prior store listing suite passed 29; targeted Ruff check passed before the latest changes. Full suite, frontend test/build, PostgreSQL, Docker/Compose and actionlint are still pending.
+- Added mock and structured OpenAI recommendation modes that receive only confirmed facts, filter unsupported model fact-key citations, use existing idempotency and cost/monthly usage accounting, and persist output as explicitly inferred suggestions. The fake-provider test passed; live OpenAI use remains unverified without a configured API key. Durable background capture worker/recovery, device-exclusive locks, release-specific store asset export and actual Animal Sound Safari evidence remain open.
+- No compliance facts have yet been generated from a live Android repository during Phase 6, and no Google Play request was made.
+
