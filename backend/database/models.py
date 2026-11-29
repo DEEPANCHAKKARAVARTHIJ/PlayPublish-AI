@@ -327,3 +327,135 @@ class ComplianceFinding(Base):
     confidence: Mapped[str] = mapped_column(String(16), nullable=False)
     verification_status: Mapped[str] = mapped_column(String(16), nullable=False)
     recommended_action: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class GameProfile(Base):
+    __tablename__ = "game_profiles"
+    __table_args__ = (UniqueConstraint("application_id", name="uq_game_profile_application"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
+    source_commit_sha: Mapped[str | None] = mapped_column(String(40))
+    analysis_report_id: Mapped[str | None] = mapped_column(ForeignKey("analysis_reports.id"))
+    facts: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+
+
+class ConfirmedApplicationFeature(Base):
+    __tablename__ = "confirmed_application_features"
+    __table_args__ = (UniqueConstraint("profile_id", "feature_key", name="uq_profile_feature"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    profile_id: Mapped[str] = mapped_column(ForeignKey("game_profiles.id"), nullable=False)
+    feature_key: Mapped[str] = mapped_column(String(100), nullable=False)
+    value: Mapped[str | None] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    evidence: Mapped[str | None] = mapped_column(Text)
+    confirmed_by: Mapped[str | None] = mapped_column(String(120))
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class StoreListingDraft(Base):
+    __tablename__ = "store_listing_drafts"
+    __table_args__ = (Index("ix_listing_draft_application", "application_id", "updated_at"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
+    profile_id: Mapped[str] = mapped_column(ForeignKey("game_profiles.id"), nullable=False)
+    source_commit_sha: Mapped[str | None] = mapped_column(String(40))
+    analysis_report_id: Mapped[str | None] = mapped_column(ForeignKey("analysis_reports.id"))
+    model: Mapped[str] = mapped_column(String(100), nullable=False)
+    prompt_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="draft")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+
+
+class StoreListingVersion(Base):
+    __tablename__ = "store_listing_versions"
+    __table_args__ = (UniqueConstraint("draft_id", "version_number", name="uq_listing_version"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    draft_id: Mapped[str] = mapped_column(ForeignKey("store_listing_drafts.id"), nullable=False)
+    job_id: Mapped[str | None] = mapped_column(ForeignKey("ai_generation_jobs.id"))
+    version_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    locale: Mapped[str] = mapped_column(String(16), nullable=False)
+    content: Mapped[dict] = mapped_column(JSON, nullable=False)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    approved_by: Mapped[str | None] = mapped_column(String(120))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class StoreListingLocalization(Base):
+    __tablename__ = "store_listing_localizations"
+    __table_args__ = (UniqueConstraint("version_id", "locale", name="uq_listing_localization"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    version_id: Mapped[str] = mapped_column(ForeignKey("store_listing_versions.id"), nullable=False)
+    locale: Mapped[str] = mapped_column(String(16), nullable=False)
+    content: Mapped[dict] = mapped_column(JSON, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="draft")
+
+
+class AIGenerationJob(Base):
+    __tablename__ = "ai_generation_jobs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
+    profile_id: Mapped[str] = mapped_column(ForeignKey("game_profiles.id"), nullable=False)
+    source_commit_sha: Mapped[str | None] = mapped_column(String(40))
+    analysis_report_id: Mapped[str | None] = mapped_column(ForeignKey("analysis_reports.id"))
+    model: Mapped[str] = mapped_column(String(100), nullable=False)
+    mode: Mapped[str] = mapped_column(String(16), nullable=False)
+    prompt_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="queued")
+    input_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    output_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    cost_usd: Mapped[float] = mapped_column(default=0.0, nullable=False)
+    cost_is_estimate: Mapped[bool] = mapped_column(default=False, nullable=False)
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class AIUsageRecord(Base):
+    __tablename__ = "ai_usage_records"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    job_id: Mapped[str] = mapped_column(ForeignKey("ai_generation_jobs.id"), unique=True, nullable=False)
+    month: Mapped[str] = mapped_column(String(7), nullable=False, index=True)
+    model: Mapped[str] = mapped_column(String(100), nullable=False)
+    input_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    output_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    cost_usd: Mapped[float] = mapped_column(nullable=False, default=0.0)
+    cost_is_estimate: Mapped[bool] = mapped_column(nullable=False, default=False)
+    mode: Mapped[str] = mapped_column(String(16), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class AIUsageMonth(Base):
+    __tablename__ = "ai_usage_months"
+
+    month: Mapped[str] = mapped_column(String(7), primary_key=True)
+    reserved_usd: Mapped[float] = mapped_column(nullable=False, default=0.0)
+    spent_usd: Mapped[float] = mapped_column(nullable=False, default=0.0)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+
+
+class ListingValidationFinding(Base):
+    __tablename__ = "listing_validation_findings"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    version_id: Mapped[str] = mapped_column(ForeignKey("store_listing_versions.id"), nullable=False)
+    severity: Mapped[str] = mapped_column(String(16), nullable=False)
+    code: Mapped[str] = mapped_column(String(64), nullable=False)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    field_name: Mapped[str | None] = mapped_column(String(64))
+
+
+class StoreListingApproval(Base):
+    __tablename__ = "store_listing_approvals"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    version_id: Mapped[str] = mapped_column(ForeignKey("store_listing_versions.id"), unique=True, nullable=False)
+    approved_by: Mapped[str] = mapped_column(String(120), nullable=False)
+    approved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)

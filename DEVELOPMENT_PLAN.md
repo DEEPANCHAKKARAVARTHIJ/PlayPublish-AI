@@ -27,7 +27,7 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 | 2 | GitHub integration and evidence-backed Android project analysis | Merged to `main` at `726bd5e` (PR #2) |
 | 3 | Isolated Android builds, signing boundary, AAB validation | Merged to `main` at `61fa849` (PR #3); real build acceptance remains unverified |
 | 3.1 | Build validation, immutable artifact storage, signing profiles and worker hardening | Merged to `main` at `290d436` (PR #4); live Android build acceptance is still unverified |
-| 3.1 follow-up | Fix Android integration defects and make real acceptance manually runnable | In progress on `phase-3.1-integration-fixes` |
+| 3.1 follow-up | Fix Android integration defects and make real acceptance manually runnable | Merged to `main` at `6f1a15e` (PR #5); live acceptance remains unverified |
 | 4 | Evidence-backed AI store listing and ASO drafts | In progress on `phase-4-ai-store-listing-generator` |
 | 5 | Emulator capture and real gameplay assets | Planned |
 | 6 | Evidence-backed compliance preparation | Planned |
@@ -98,8 +98,8 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 - [ ] Verify keystore import, signing, APK/AAB signatures and expected-certificate matching with a disposable key in the real Android fixture build.
 - [ ] Supply approved worker and validator images, run an actual fixture APK and AAB build, and validate source-streaming/cancellation end to end. Docker, SDK and configured images are not available locally.
 - [ ] Run the private Animal Sound Safari build if a read-only repository token and approved build environment are available.
-- [x] Open Phase 3.1 PR #4 for review; do not merge without approval.
-- [x] Standard PR CI passed on commit `3413bc7` (run #30): backend tests, Ruff, Docker image builds, PostgreSQL integration, frontend production build, and Docker Compose smoke checks. The Android fixture integration job was skipped because its required repository variables are not configured; real build/signing acceptance remains open.
+- [x] Phase 3.1 PR #4 merged at `290d436`; targeted integration follow-up PR #5 merged at `6f1a15e`.
+- [x] Standard CI passed for Phase 3.1. The real Android fixture job was skipped because repository variables were not configured; actual APK/AAB signing acceptance remains open.
 
 ### Phase 3.1 integration-fixes acceptance tracking
 
@@ -109,13 +109,16 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 - [x] Validate required app ID/version metadata, variant identity and native-library/AAB compatibility before signing; production signing requires matching exact-commit analysis metadata.
 - [x] Make real Android acceptance manually runnable, emit explicit passed/failed/skipped summary, and retain generated APK/AAB plus JSON evidence without credentials.
 - [ ] Run the live Android integration job using approved fixture/image variables; none are configured in the current environment.
-- [x] Open targeted integration-fixes [PR #5](https://github.com/DEEPANCHAKKARAVARTHIJ/PlayPublish-AI/pull/5); leave it unmerged pending review.
+- [x] Targeted integration-fixes [PR #5](https://github.com/DEEPANCHAKKARAVARTHIJ/PlayPublish-AI/pull/5) merged into `main` at `6f1a15e`.
 
 ## Phase 4 acceptance tracking
 
-- [ ] Add a structured OpenAI Responses API adapter with explicit mock mode, spending limits, timeout/retry behavior, secret sanitization, and privacy-bounded prompts.
-- [ ] Persist evidence-backed game profiles, listing drafts/versions, localization, generation usage/cost, validation findings, and approval state.
-- [ ] Implement deterministic Google Play metadata and policy validation; keep generated text editable and unapproved until human confirmation.
-- [ ] Add the Store Listings dashboard, editor, preview, character counters, validation warnings, history, approval, and local export.
-- [ ] Run backend/Ruff/PostgreSQL/frontend/Docker CI and configured Android acceptance; the latter remains independently gated.
+- [x] Add structured OpenAI output, explicit mock mode, configurable usage/cost limits, timeouts/retries, secret sanitization, and privacy-bounded prompts.
+- [x] Persist evidence-backed game profiles, listing drafts/versions, localization, generation usage/cost, validation findings, and approval state.
+- [x] Implement deterministic metadata checks; keep generated text editable until human approval.
+- [x] Add the Store Listings dashboard, fact editor, character counters, validation warnings, history, approval, and local JSON export.
+- [x] Run the backend suite (75 passed, 3 skipped), Ruff, Python compilation, and frontend production build locally.
+- [ ] Run PostgreSQL and Docker CI checks; this machine has no Docker executable or `TEST_POSTGRES_URL`, so those checks require GitHub Actions.
+- [ ] Run configured Android acceptance; the fixture/toolchain inputs are still gated and not configured.
+- [ ] Live OpenAI API call; `OPENAI_API_KEY` is not configured, and automated tests use an isolated fake provider.
 - [ ] Create a separate Phase 4 PR and do not merge without approval.
