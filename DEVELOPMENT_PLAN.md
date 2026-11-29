@@ -80,5 +80,6 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 - [x] Detect host Android build tools, versions, compatibility, resources, and configured Docker worker image without installing software or accepting SDK licenses.
 - [x] Add exact-commit source acquisition and a resource-limited Docker build worker with bounded workspaces, scoped persistent Gradle cache, cancellation/deadlines, log redaction, artifact hashes, and build error categories.
 - [x] Add APK/AAB generation endpoints, explicit release signing request, host-side signing tools, bounded structural artifact validation, optional worker-side bundletool validation, artifact download, and build history.
+- [x] Run the backend suite, Ruff, Python compilation, and frontend production build locally.
 - [ ] Verify private repository acquisition with a read-only `GITHUB_TOKEN`; this machine has no configured token.
 - [ ] Run an Android build against a configured Docker image; Docker and a worker image are unavailable on this machine.

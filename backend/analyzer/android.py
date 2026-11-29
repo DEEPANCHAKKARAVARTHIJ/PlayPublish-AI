@@ -152,6 +152,9 @@ def analyze_android(files: dict[str, str]) -> dict:
     findings: list[dict] = []
     summary: dict[str, dict] = {}
     modules, application_gradle = _classify_modules(gradle, catalog)
+    verified_application_files = {
+        module["source_file"] for module in modules if module["kind"] == "application"
+    }
 
     def add(
         category: str,
@@ -344,7 +347,14 @@ def analyze_android(files: dict[str, str]) -> dict:
                 for key, pattern in SDK_KEYS.items():
                     match = re.search(pattern, line)
                     if match:
-                        take(key, match.group(1), path, number, line.strip())
+                        take(
+                            key,
+                            match.group(1),
+                            path,
+                            number,
+                            line.strip(),
+                            status="verified" if path in verified_application_files else "inferred",
+                        )
             match = re.search(
                 r"(?:implementation|api|runtimeOnly|kapt|ksp)\s*\(?\s*[\"']([^\"']+)[\"']", line
             )
@@ -484,6 +494,19 @@ def analyze_android(files: dict[str, str]) -> dict:
             "Confirm release signing configuration in the local build environment.",
         )
     for path, text in gradle.items():
+        for number, line in enumerate(text.splitlines(), 1):
+            safe_line = _redact_evidence(line.strip())
+            if safe_line != line.strip():
+                add(
+                    "secret_detection",
+                    "Potential credential detected and redacted",
+                    path,
+                    number,
+                    safe_line,
+                    "medium",
+                    "inferred",
+                    "Remove the credential from source history and rotate it if it was real.",
+                )
         for number, line in enumerate(text.splitlines(), 1):
             if re.search(r"(?i)(?:password|secret|token|api[_-]?key)\s*[=:]", line):
                 add(
@@ -666,6 +689,11 @@ def _classify_modules(gradle: dict[str, str], catalogs: dict[str, str]) -> tuple
             kind = "library"
         elif "com.android.dynamic-feature" in plugin_ids:
             kind = "dynamic_feature"
+        elif re.search(r"\bapplicationId(?:\s*=)?\s*[\"']", text):
+            # applicationId is app-only DSL evidence, but the plugin declaration is absent.
+            # Keep analysis possible while withholding build eligibility until verified.
+            kind = "application_inferred"
+            application_gradle[source] = text
         elif re.search(r"com\.android\.(?:application|library|dynamic-feature)", text):
             kind = "root_or_plugin_declaration"
         else:

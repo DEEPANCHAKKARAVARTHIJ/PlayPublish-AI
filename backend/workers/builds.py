@@ -19,6 +19,14 @@ LEASE_SECONDS = 60
 MAX_LOG_CHARS = 250_000
 
 
+def _expired(value: datetime | None, now: datetime) -> bool:
+    if value is None:
+        return False
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return value <= now
+
+
 def _heartbeat(factory: sessionmaker, job_id: str, worker_id: str) -> threading.Event:
     stop = threading.Event()
 
@@ -29,7 +37,7 @@ def _heartbeat(factory: sessionmaker, job_id: str, worker_id: str) -> threading.
                 job = db.get(BuildJob, job_id)
                 if not job or job.worker_id != worker_id or job.status != "running":
                     return
-                if job.deadline_at and now >= job.deadline_at:
+                if _expired(job.deadline_at, now):
                     job.cancel_requested = True
                 job.heartbeat_at = now
                 job.lease_expires_at = now + timedelta(seconds=LEASE_SECONDS)
@@ -59,7 +67,7 @@ def _claim(factory: sessionmaker, worker_id: str) -> str | None:
         if not job:
             return None
         job_id = job.id
-        if job.deadline_at and job.deadline_at <= now:
+        if _expired(job.deadline_at, now):
             job.status = "failed"
             job.error_category = "timeout"
             job.error = "Build exceeded its execution deadline."
@@ -185,7 +193,7 @@ def process_queued_build(
                     return "cancelled"
                 if job.cancel_requested:
                     return "cancelled"
-                if job.deadline_at and datetime.now(UTC) >= job.deadline_at:
+                if _expired(job.deadline_at, datetime.now(UTC)):
                     return "timeout"
             return None
 
@@ -283,6 +291,20 @@ class BuildWorker:
         self.thread: threading.Thread | None = None
 
     def start(self) -> None:
+        with self.factory() as db:
+            db.execute(
+                update(BuildJob)
+                .where(BuildJob.status == "running", BuildJob.lease_expires_at.is_(None))
+                .values(
+                    status="queued",
+                    progress="Recovered after server restart",
+                    worker_id=None,
+                    heartbeat_at=None,
+                    deadline_at=None,
+                    updated_at=datetime.now(UTC),
+                )
+            )
+            db.commit()
         self.thread = threading.Thread(target=self._run, name="playpublish-build", daemon=True)
         self.thread.start()
 

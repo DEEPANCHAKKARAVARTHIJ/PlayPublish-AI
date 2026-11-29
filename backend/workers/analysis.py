@@ -23,6 +23,14 @@ from backend.settings import settings
 LEASE_SECONDS = 60
 
 
+def _expired(value: datetime | None, now: datetime) -> bool:
+    if value is None:
+        return False
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return value <= now
+
+
 def _start_heartbeat(factory: sessionmaker, job_id: str, worker_id: str) -> threading.Event:
     stop = threading.Event()
 
@@ -33,7 +41,7 @@ def _start_heartbeat(factory: sessionmaker, job_id: str, worker_id: str) -> thre
                 job = db.get(AnalysisJob, job_id)
                 if not job or job.worker_id != worker_id or job.status != "running":
                     return
-                if job.deadline_at and now >= job.deadline_at:
+                if _expired(job.deadline_at, now):
                     job.cancel_requested = True
                 job.heartbeat_at = now
                 job.lease_expires_at = now + timedelta(seconds=LEASE_SECONDS)
@@ -67,7 +75,7 @@ def process_queued_job(
         if not job:
             return False
         job_id = job.id
-        if job.deadline_at and job.deadline_at <= now:
+        if _expired(job.deadline_at, now):
             job.status = "failed"
             job.error = "Analysis exceeded its execution deadline."
             job.progress = "Analysis deadline exceeded"
@@ -125,7 +133,7 @@ def process_queued_job(
             if job.cancel_requested:
                 job.status = "cancelled"
                 job.progress = "Analysis cancelled"
-            elif job.deadline_at and datetime.now(UTC) >= job.deadline_at:
+            elif _expired(job.deadline_at, datetime.now(UTC)):
                 job.status = "failed"
                 job.error = "Analysis exceeded its execution deadline."
                 job.progress = "Analysis deadline exceeded"
@@ -182,12 +190,27 @@ class AnalysisWorker:
         self.thread: threading.Thread | None = None
 
     def start(self) -> None:
+        # Phase 2 jobs predate worker leases; recover only legacy running rows without one.
+        with self.factory() as db:
+            db.execute(
+                update(AnalysisJob)
+                .where(AnalysisJob.status == "running", AnalysisJob.lease_expires_at.is_(None))
+                .values(
+                    status="queued",
+                    progress="Recovered after server restart",
+                    worker_id=None,
+                    heartbeat_at=None,
+                    deadline_at=None,
+                    updated_at=datetime.now(UTC),
+                )
+            )
+            db.commit()
         self.thread = threading.Thread(target=self._run, name="playpublish-analysis", daemon=True)
         self.thread.start()
 
     def _run(self) -> None:
         while not self.stopped.is_set():
-            if not process_queued_job(self.factory, worker_id=self.worker_id):
+            if not process_queued_job(self.factory):
                 self.stopped.wait(0.5)
 
     def stop(self) -> None:
