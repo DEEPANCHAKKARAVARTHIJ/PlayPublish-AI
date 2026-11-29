@@ -50,10 +50,19 @@ jobs:
           APP_PASSWORD='ci-test-password-123' APP_AUTH_SECRET='ci-test-signing-secret-that-is-longer-than-32-bytes' docker compose -p playpublish-ci up -d --build
       - name: Wait for health API and authenticate
         run: |
+          api_ready=false
           for attempt in $(seq 1 40); do
-            if curl --fail http://127.0.0.1:8000/api/v1/health; then break; fi
+            if curl --silent --show-error --fail http://127.0.0.1:8000/api/v1/health; then
+              api_ready=true
+              break
+            fi
             sleep 2
           done
+          if [ "$api_ready" != true ]; then
+            docker compose -p playpublish-ci ps -a
+            docker compose -p playpublish-ci logs --no-color api
+            exit 1
+          fi
           curl --fail http://127.0.0.1:8080/ >/dev/null
           curl --fail -X POST http://127.0.0.1:8000/api/v1/auth/login -H 'Content-Type: application/json' -d '{"username":"developer","password":"ci-test-password-123"}' | python -c 'import json,sys; assert json.load(sys.stdin)["token_type"] == "bearer"'
       - if: always()
