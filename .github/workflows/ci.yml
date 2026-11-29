@@ -67,7 +67,7 @@ jobs:
       - name: Wait for health API and authenticate
         run: |
           api_ready=false
-          for attempt in $(seq 1 40); do
+          for _ in $(seq 1 40); do
             if curl --silent --show-error --fail http://127.0.0.1:8000/api/v1/health; then
               api_ready=true
               break
