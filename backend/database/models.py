@@ -367,7 +367,6 @@ class StoreListingDraft(Base):
     model: Mapped[str] = mapped_column(String(100), nullable=False)
     prompt_version: Mapped[str] = mapped_column(String(32), nullable=False)
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="draft")
-    next_version_number: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
 
 
@@ -385,12 +384,10 @@ class StoreListingVersion(Base):
     source_commit_sha: Mapped[str | None] = mapped_column(String(40))
     analysis_report_id: Mapped[str | None] = mapped_column(ForeignKey("analysis_reports.id"))
     confirmed_facts_snapshot: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
-    provider_facts_snapshot: Mapped[dict | None] = mapped_column(JSON)
     provider: Mapped[str] = mapped_column(String(32), nullable=False, default="mock")
     model: Mapped[str] = mapped_column(String(100), nullable=False, default="mock")
     prompt_version: Mapped[str] = mapped_column(String(32), nullable=False, default="1.0")
     content_sha256: Mapped[str] = mapped_column(String(64), nullable=False, default="")
-    provenance_verified: Mapped[bool] = mapped_column(default=False, nullable=False)
     approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     approved_by: Mapped[str | None] = mapped_column(String(120))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
@@ -478,83 +475,3 @@ class StoreListingApproval(Base):
     approved_by: Mapped[str] = mapped_column(String(120), nullable=False)
     approved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     content_sha256: Mapped[str] = mapped_column(String(64), nullable=False, default="")
-
-
-class EmulatorProfile(Base):
-    __tablename__ = "emulator_profiles"
-    __table_args__ = (UniqueConstraint("adb_serial", name="uq_emulator_adb_serial"),)
-    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
-    name: Mapped[str] = mapped_column(String(120), nullable=False)
-    adb_serial: Mapped[str] = mapped_column(String(120), nullable=False)
-    disposable: Mapped[bool] = mapped_column(default=False, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
-
-
-class ScreenshotScenario(Base):
-    __tablename__ = "screenshot_scenarios"
-    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
-    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
-    name: Mapped[str] = mapped_column(String(120), nullable=False)
-    actions: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
-
-
-class CaptureJob(Base):
-    __tablename__ = "capture_jobs"
-    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
-    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
-    artifact_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
-    source_commit_sha: Mapped[str] = mapped_column(String(40), nullable=False)
-    device_profile: Mapped[dict] = mapped_column(JSON, nullable=False)
-    scenario_id: Mapped[str] = mapped_column(ForeignKey("screenshot_scenarios.id"), nullable=False)
-    status: Mapped[str] = mapped_column(String(16), nullable=False, default="queued")
-    cancel_requested: Mapped[bool] = mapped_column(default=False, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
-
-
-class CreativeTemplate(Base):
-    __tablename__ = "creative_templates"
-    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
-    name: Mapped[str] = mapped_column(String(120), unique=True, nullable=False)
-    configuration: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
-
-
-class AssetGenerationJob(Base):
-    __tablename__ = "asset_generation_jobs"
-    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
-    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
-    status: Mapped[str] = mapped_column(String(16), nullable=False, default="completed")
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
-
-
-class AssetVersion(Base):
-    __tablename__ = "asset_versions"
-    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
-    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
-    job_id: Mapped[str | None] = mapped_column(ForeignKey("asset_generation_jobs.id"))
-    kind: Mapped[str] = mapped_column(String(32), nullable=False)
-    relative_path: Mapped[str] = mapped_column(String(1024), nullable=False, unique=True)
-    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
-    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
-    provenance: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
-    approved_sha256: Mapped[str | None] = mapped_column(String(64))
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
-
-
-class AssetValidationFinding(Base):
-    __tablename__ = "asset_validation_findings"
-    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
-    asset_version_id: Mapped[str] = mapped_column(ForeignKey("asset_versions.id"), nullable=False)
-    code: Mapped[str] = mapped_column(String(64), nullable=False)
-    severity: Mapped[str] = mapped_column(String(16), nullable=False)
-    details: Mapped[str] = mapped_column(Text, nullable=False)
-
-
-class AssetApproval(Base):
-    __tablename__ = "asset_approvals"
-    __table_args__ = (UniqueConstraint("asset_version_id", name="uq_asset_approval_version"),)
-    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
-    asset_version_id: Mapped[str] = mapped_column(ForeignKey("asset_versions.id"), nullable=False)
-    approved_by: Mapped[str] = mapped_column(String(120), nullable=False)
-    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)

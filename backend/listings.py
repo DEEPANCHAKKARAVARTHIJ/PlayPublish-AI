@@ -16,9 +16,6 @@ TYPED_FEATURE_VALUES = {
     "advertisements": {"present", "absent", "unknown"},
     "in_app_purchases": {"available", "not_available", "unknown"},
     "offline_online": {"offline_only", "online_required", "online_optional", "unknown"},
-    "multiplayer": {"available", "not_available", "unknown"},
-    "leaderboards": {"available", "not_available", "unknown"},
-    "achievements": {"available", "not_available", "unknown"},
 }
 
 
@@ -94,7 +91,6 @@ KNOWN_FACTS = {
     "application_name", "package_name", "genre", "gameplay_mechanics", "controls",
     "game_modes", "offline_online", "advertisements", "in_app_purchases",
     "target_audience", "supported_languages", "accessibility", "unique_selling_points",
-    "multiplayer", "leaderboards", "achievements",
     "version_name", "version_code", "compose", "min_sdk", "target_sdk", "permissions",
     "dependencies", "firebase", "analytics", "animal_count", "content_categories",
 }
@@ -102,7 +98,6 @@ MODEL_FACTS = {
     "application_name", "genre", "gameplay_mechanics", "controls", "game_modes",
     "offline_online", "advertisements", "in_app_purchases", "target_audience",
     "supported_languages", "accessibility", "unique_selling_points", "animal_count",
-    "multiplayer", "leaderboards", "achievements",
     "content_categories",
 }
 
@@ -224,8 +219,8 @@ def validate_listing(content: ListingContent, facts: dict) -> list[dict[str, str
 
 def _supports_claim(key: str, facts: dict) -> bool:
     fact_keys = {
-        "multiplayer": ("multiplayer",), "leaderboards": ("leaderboards",),
-        "achievements": ("achievements",), "no_ads": ("advertisements",),
+        "multiplayer": ("game_modes",), "leaderboards": ("game_modes",),
+        "achievements": ("game_modes",), "no_ads": ("advertisements",),
         "free": (), "offline": ("offline_online",),
         "in_app_purchases": ("in_app_purchases",),
     }
@@ -239,7 +234,7 @@ def _supports_claim(key: str, facts: dict) -> bool:
                 return True
             if key == "in_app_purchases" and ("yes" in value or "available" in value):
                 return True
-            if key in ("multiplayer", "leaderboards", "achievements") and value == "available":
+            if key in ("multiplayer", "leaderboards", "achievements") and key.rstrip("s") in value:
                 return True
     return False
 
@@ -280,8 +275,7 @@ def sanitize_listing(content: ListingContent) -> ListingContent:
 
 
 def mock_listing(facts: dict) -> ListingContent:
-    allowed = ({key: str(value) for key, value in facts.items() if isinstance(value, str)}
-               if all(isinstance(value, str) for value in facts.values()) else confirmed_facts(facts))
+    allowed = confirmed_facts(facts)
     name = allowed.get("application_name", "Game").strip()[:30]
     genre = allowed.get("genre")
     mechanics = allowed.get("gameplay_mechanics")

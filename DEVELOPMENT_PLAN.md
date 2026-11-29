@@ -29,8 +29,8 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 | 3.1 | Build validation, immutable artifact storage, signing profiles and worker hardening | Merged to `main` at `290d436` (PR #4); live Android build acceptance is still unverified |
 | 3.1 follow-up | Fix Android integration defects and make real acceptance manually runnable | Merged to `main` at `6f1a15e` (PR #5); live acceptance remains unverified |
 | 4 | Evidence-backed AI store listing and ASO drafts | Merged to `main` through PR #6 at `0749d29`; stabilization in progress on `phase-4-stabilization` |
-| 4 stabilization | CI and Phase 4 correctness/security fixes | Merged to `main` at `bdaf91c` (PR #7) |
-| 5 | Emulator capture and creative assets | In progress on `phase-5-creative-assets-generator`; deterministic image pipeline and workspace are implemented, live capture remains gated |
+| 4 stabilization | CI and Phase 4 correctness/security fixes | In progress; Phase 5 remains paused until CI passes and the stabilization PR is reviewed |
+| 5 | Emulator capture and real gameplay assets | Planned after Phase 4 stabilization is reviewed and merged |
 | 6 | Evidence-backed compliance preparation | Planned |
 | 7 | Play Developer API integration | Planned |
 | 8 | Play Console browser assistance for unsupported flows | Planned |
@@ -131,25 +131,4 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 - [ ] Run configured Android acceptance; the fixture/toolchain inputs are still gated and not configured.
 - [ ] Live OpenAI API call; `OPENAI_API_KEY` is not configured, and automated tests use an isolated fake provider.
 - [x] Phase 4 was merged through [PR #6](https://github.com/DEEPANCHAKKARAVARTHIJ/PlayPublish-AI/pull/6) at `0749d29`.
-- [x] Phase 4 stabilization was merged through [PR #7](https://github.com/DEEPANCHAKKARAVARTHIJ/PlayPublish-AI/pull/7) at `bdaf91c`; GitHub Actions standard checks passed.
-- [ ] Real Android build acceptance and live OpenAI generation remain unverified.
-
-## Phase 5 creative assets
-
-- [x] Start the feature branch from Phase 4 stabilization merge `bdaf91c`.
-- [x] Add an additive migration for emulator profiles, scenario definitions, capture jobs, templates, generation jobs, immutable asset versions, validation findings, and checksum-bound approvals.
-- [x] Add deterministic Pillow icon, feature graphic, phone/tablet canvases, and captioned marketing graphics using six local templates; no paid image service is called.
-- [x] Add bounded image decoding, accepted-format checks, size/dimension limits, SHA-256 storage, path containment, integrity-checked download, and immutable approval checks.
-- [x] Add asset upload/generation/history/download/approval endpoints and a Creative Assets application workspace.
-- [x] Keep uploaded source images separate from generated marketing graphics; generated canvases are not represented as actual gameplay captures.
-- [x] Detect ADB availability and enumerate connected devices with explicit selection metadata.
-- [x] Enumerate ADB devices, sort emulator candidates first, and require explicit device and APK selection. Physical devices require a separate confirmation; capture never uninstalls an app.
-- [x] Add structured bounded launch/wait/tap/swipe/back/screen-verification/capture scenarios, persisted capture state, execution deadlines, cooperative cancellation, screenshot gallery, tablet canvases, and ZIP export of checksum-approved assets.
-- [x] Validate APK SHA-256 and build ownership, use the trusted validator's exact application ID, install only that package, verify its installed package path, and bind each actual capture to APK SHA, commit, device profile, and scenario.
-- [ ] Run live ADB installation, capture, crash/navigation, cancellation and safe-cleanup acceptance. This machine has no configured Android emulator or trusted APK.
-- [ ] Prepare Animal Sound Safari scenarios only after actual APK screens can be inspected; required screen existence cannot be verified in this environment.
-- [ ] Improve heuristic text clipping/safe-margin validation and verify localized rendering with appropriately licensed multilingual fonts. No font files are bundled.
-- Google Play asset sizing is validated against [official Play Console preview asset requirements](https://support.google.com/googleplay/android-developer/answer/9866151?hl=en): icon 512×512 PNG (1 MiB limit), feature graphic 1024×500, and technical validation is not policy approval.
-- [x] Local validation: backend 97 passed / 3 skipped; Ruff; frontend 6 passed; frontend production build; migration startup tests; `git diff --check`.
-- [ ] PostgreSQL, Docker image/Compose, and actionlint checks are pending feature-branch GitHub Actions; those tools/services are not configured locally.
-- [ ] Live emulator/Animal Sound Safari acceptance remains pending a trusted APK and connected emulator. No gameplay screenshots were fabricated.
+- [ ] Open the Phase 4 stabilization PR; leave unmerged pending review.

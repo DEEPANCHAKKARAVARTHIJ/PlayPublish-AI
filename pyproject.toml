@@ -18,8 +18,6 @@ dependencies = [
   "pwdlib[argon2]>=0.2,<1.0",
   "httpx>=0.27,<1.0",
   "openai>=3.60,<4.0",
-  "Pillow>=10.4,<12.0",
-  "python-multipart>=0.0.12,<1.0",
 ]
 
 [project.optional-dependencies]

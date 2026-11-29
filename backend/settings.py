@@ -67,9 +67,6 @@ class Settings(BaseSettings):
     signing_profile_dir: str = Field(
         default="artifacts/signing-profiles", validation_alias="SIGNING_PROFILE_DIR"
     )
-    creative_asset_dir: str = Field(default="artifacts/creative-assets", validation_alias="CREATIVE_ASSET_DIR")
-    max_creative_asset_storage_mb: int = Field(default=10240, gt=0, le=1048576, validation_alias="MAX_CREATIVE_ASSET_STORAGE_MB")
-    creative_font_path: str | None = Field(default=None, validation_alias="CREATIVE_FONT_PATH")
 
     @field_validator("build_worker_image", "build_validator_image")
     @classmethod

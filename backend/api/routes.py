@@ -1,17 +1,12 @@
 import hashlib
-import io
 import json
 import os
-import re
-import shutil
-import subprocess
 import tempfile
-import zipfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, UploadFile, status
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi.responses import FileResponse
 from sqlalchemy import case, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
@@ -42,14 +37,6 @@ from backend.builds.signing import (
     reject_symlink_components,
     secure_signing_path,
 )
-from backend.creative_assets import (
-    TEMPLATES,
-    checksum,
-    create_asset,
-    encode_png,
-    load_image,
-    verify_asset,
-)
 from backend.database.db import get_db
 from backend.database.models import (
     AIGenerationJob,
@@ -59,19 +46,12 @@ from backend.database.models import (
     AnalysisReport,
     Application,
     Approval,
-    AssetApproval,
-    AssetGenerationJob,
-    AssetValidationFinding,
-    AssetVersion,
     BuildArtifact,
     BuildJob,
-    CaptureJob,
     ConfirmedApplicationFeature,
-    EmulatorProfile,
     GameProfile,
     ListingValidationFinding,
     RepositoryConnection,
-    ScreenshotScenario,
     SigningProfile,
     StoreListingApproval,
     StoreListingDraft,
@@ -115,435 +95,6 @@ def _github_error(exc: GitHubError) -> HTTPException:
 @router.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok", "mode": "local"}
-
-
-def _asset_path(record: AssetVersion) -> Path:
-    configured = Path(settings.creative_asset_dir)
-    reject_symlink_components(configured)
-    root = configured.resolve()
-    unresolved = root / record.relative_path
-    reject_symlink_components(unresolved)
-    candidate = unresolved.resolve()
-    if not candidate.is_relative_to(root):
-        raise HTTPException(status_code=410, detail="Asset path is invalid")
-    return candidate
-
-
-def _asset_json(record: AssetVersion, db: Session | None = None) -> dict:
-    path = _asset_path(record)
-    valid = path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == record.sha256
-    findings = []
-    if db:
-        findings = [{"code": row.code, "severity": row.severity, "details": row.details}
-                    for row in db.scalars(select(AssetValidationFinding).where(
-                        AssetValidationFinding.asset_version_id == record.id))]
-    # UI does not imply game capture for generated designs.
-    return {"id": record.id, "kind": record.kind, "sha256": record.sha256,
-            "size_bytes": record.size_bytes, "provenance": record.provenance,
-            "approved": record.approved_sha256 == record.sha256, "integrity_valid": valid,
-            "download_url": f"/applications/{record.application_id}/assets/{record.id}/download",
-            "findings": findings}
-
-
-@router.get("/applications/{application_id}/assets/templates")
-def creative_templates(application_id: str, db: Session = Depends(get_db), _: str = Depends(current_user)) -> dict:
-    _application(db, application_id)
-    return {"templates": [{"id": name, "name": name.replace("-", " ").title()} for name in TEMPLATES],
-            "device_readiness": detect_adb_devices()}
-
-
-@router.get("/applications/{application_id}/screenshot-scenarios")
-def list_screenshot_scenarios(application_id: str, db: Session = Depends(get_db), _: str = Depends(current_user)) -> list[dict]:
-    _application(db, application_id)
-    return [{"id": item.id, "name": item.name, "actions": item.actions}
-            for item in db.scalars(select(ScreenshotScenario).where(ScreenshotScenario.application_id == application_id))]
-
-
-@router.post("/applications/{application_id}/screenshot-scenarios", status_code=status.HTTP_201_CREATED)
-def save_screenshot_scenario(application_id: str, payload: dict,
-                             db: Session = Depends(get_db), _: str = Depends(current_user)) -> dict:
-    _application(db, application_id)
-    name, actions = payload.get("name"), payload.get("actions")
-    if not isinstance(name, str) or not name.strip() or len(name) > 120:
-        raise HTTPException(status_code=422, detail="Scenario name must contain 1 to 120 characters")
-    if not isinstance(actions, list) or not 1 <= len(actions) <= 30:
-        raise HTTPException(status_code=422, detail="Scenarios require between 1 and 30 structured actions")
-    wait_total = 0
-    allowed = {"launch", "wait", "tap", "swipe", "back", "verify_screen", "capture"}
-    clean = []
-    for action in actions:
-        if not isinstance(action, dict) or action.get("type") not in allowed:
-            raise HTTPException(status_code=422, detail="Scenario actions must use the supported structured action types")
-        kind = action["type"]
-        if kind == "wait":
-            seconds = action.get("seconds")
-            if not isinstance(seconds, int) or not 0 <= seconds <= 30:
-                raise HTTPException(status_code=422, detail="Wait duration must be 0–30 seconds")
-            wait_total += seconds
-            clean.append({"type": kind, "seconds": seconds})
-        elif kind == "tap":
-            x, y = action.get("x"), action.get("y")
-            if not all(isinstance(v, int) and 0 <= v <= 1000 for v in (x, y)):
-                raise HTTPException(status_code=422, detail="Tap coordinates must be normalized integers from 0 to 1000")
-            clean.append({"type": kind, "x": x, "y": y})
-        elif kind == "swipe":
-            coords = [action.get(key) for key in ("x1", "y1", "x2", "y2")]
-            duration = action.get("duration_ms", 300)
-            if not all(isinstance(v, int) and 0 <= v <= 1000 for v in coords) or not isinstance(duration, int) or not 50 <= duration <= 2000:
-                raise HTTPException(status_code=422, detail="Swipe coordinates and duration are outside safe bounds")
-            clean.append({"type": kind, "x1": coords[0], "y1": coords[1], "x2": coords[2], "y2": coords[3], "duration_ms": duration})
-        elif kind == "verify_screen":
-            text = action.get("text")
-            if not isinstance(text, str) or not text.strip() or len(text) > 200:
-                raise HTTPException(status_code=422, detail="Screen verification requires 1–200 characters")
-            clean.append({"type": kind, "text": text})
-        else:
-            clean.append({"type": kind})
-    if wait_total > 120:
-        raise HTTPException(status_code=422, detail="Total scenario wait time cannot exceed 120 seconds")
-    scenario = ScreenshotScenario(application_id=application_id, name=name.strip(), actions=clean)
-    db.add(scenario); db.commit(); db.refresh(scenario)
-    return {"id": scenario.id, "name": scenario.name, "actions": scenario.actions}
-
-
-def detect_adb_devices() -> dict:
-    adb = shutil.which("adb")
-    if not adb:
-        return {"available": False, "adb_path": None, "devices": [], "message": "Android SDK Platform Tools / ADB not detected"}
-    try:
-        result = subprocess.run([adb, "devices", "-l"], capture_output=True, text=True, timeout=8, check=False)
-    except (OSError, subprocess.TimeoutExpired):
-        return {"available": True, "adb_path": adb, "devices": [], "message": "ADB probe failed or timed out"}
-    devices = []
-    for line in result.stdout.splitlines()[1:]:
-        fields = line.split()
-        if len(fields) >= 2 and fields[1] == "device":
-            devices.append({"serial": fields[0], "profile": "emulator" if fields[0].startswith("emulator-") else "physical", "disposable": fields[0].startswith("emulator-")})
-    devices.sort(key=lambda item: (not item["disposable"], item["serial"]))
-    return {"available": result.returncode == 0, "adb_path": adb, "devices": devices,
-            "message": "Select a device explicitly; emulator profiles are preferred"}
-
-
-@router.get("/applications/{application_id}/assets")
-def list_creative_assets(application_id: str, db: Session = Depends(get_db), _: str = Depends(current_user)) -> list[dict]:
-    _application(db, application_id)
-    return [_asset_json(item, db) for item in db.scalars(select(AssetVersion).where(
-        AssetVersion.application_id == application_id).order_by(AssetVersion.created_at.desc()))]
-
-
-@router.post("/applications/{application_id}/assets/source", status_code=status.HTTP_201_CREATED)
-async def upload_creative_source(application_id: str, file: UploadFile,
-                                 db: Session = Depends(get_db), _: str = Depends(current_user)) -> dict:
-    _application(db, application_id)
-    data = await file.read(12 * 1024 * 1024 + 1)
-    try:
-        source = load_image(data)
-    except Exception as exc:
-        raise HTTPException(status_code=422, detail="Source must be a bounded, valid PNG, JPEG or WebP image") from exc
-    # Original user content is stored independently and is never mislabeled as a live capture.
-    output = encode_png(source)
-    return _persist_asset(db, application_id, "user-source", output,
-                          {"origin": "user-upload", "original_filename": Path(file.filename or "image").name[:160]})
-
-
-def _persist_asset(db: Session, application_id: str, kind: str, data: bytes, provenance: dict) -> dict:
-    digest = checksum(data)
-    duplicate = db.scalar(select(AssetVersion).where(AssetVersion.application_id == application_id,
-        AssetVersion.sha256 == digest).limit(1))
-    if duplicate:
-        db.add(AssetValidationFinding(asset_version_id=duplicate.id, code="duplicate-content",
-            severity="warning", details="Another generation request produced identical SHA-256 content."))
-        db.commit()
-        return _asset_json(duplicate, db)
-    configured = Path(settings.creative_asset_dir)
-    reject_symlink_components(configured)
-    base = configured.resolve()
-    base.mkdir(parents=True, exist_ok=True)
-    name = f"{application_id}/{digest}.png"
-    target = (base / name).resolve()
-    if not target.is_relative_to(base):
-        raise HTTPException(status_code=422, detail="Unsafe asset path")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if not target.exists():
-        used = sum(item.stat().st_size for item in base.rglob("*") if item.is_file() and not item.is_symlink())
-        if used + len(data) > settings.max_creative_asset_storage_mb * 1024 * 1024:
-            raise HTTPException(status_code=413, detail="Creative asset storage quota is exhausted")
-        try:
-            with target.open("xb") as stream:
-                stream.write(data)
-        except FileExistsError:
-            pass
-    if hashlib.sha256(target.read_bytes()).hexdigest() != digest:
-        raise HTTPException(status_code=409, detail="Immutable asset collision failed integrity verification")
-    job = AssetGenerationJob(application_id=application_id, status="completed")
-    db.add(job)
-    db.flush()
-    record = AssetVersion(application_id=application_id, job_id=job.id, kind=kind,
-                          relative_path=name, sha256=digest, size_bytes=len(data), provenance=provenance)
-    db.add(record)
-    db.flush()
-    db.commit()
-    db.refresh(record)
-    return _asset_json(record, db)
-
-
-@router.post("/applications/{application_id}/assets/generate", status_code=status.HTTP_201_CREATED)
-def generate_creative_asset(application_id: str, payload: dict,
-                            db: Session = Depends(get_db), _: str = Depends(current_user)) -> dict:
-    app = _application(db, application_id)
-    kind, template = payload.get("kind"), payload.get("template", "clean-gameplay-showcase")
-    if kind not in {"icon", "feature-graphic", "phone-screenshot", "tablet-screenshot", "marketing-screenshot"}:
-        raise HTTPException(status_code=422, detail="Unsupported creative asset kind")
-    title = str(payload.get("title") or app.name)[:80]
-    caption = str(payload.get("caption") or "")[:100]
-    locale = payload.get("locale", "en-US")
-    if locale not in {"en-US", "en-GB", "hi-IN", "ta-IN", "es-ES", "fr-FR"}:
-        raise HTTPException(status_code=422, detail="Choose a supported locale for promotional copy")
-    font_scale = payload.get("font_scale", 1.0)
-    if isinstance(font_scale, bool) or not isinstance(font_scale, (int, float)) or not 0.5 <= font_scale <= 2.0:
-        raise HTTPException(status_code=422, detail="Font scale must be between 0.5 and 2.0")
-    for color_key in ("background", "accent"):
-        if payload.get(color_key) is not None and not isinstance(payload[color_key], str):
-            raise HTTPException(status_code=422, detail="Colors must use #RRGGBB format")
-    source = None
-    source_id = payload.get("source_asset_id")
-    if source_id:
-        source_record = db.scalar(select(AssetVersion).where(AssetVersion.id == source_id,
-            AssetVersion.application_id == application_id, AssetVersion.kind == "user-source"))
-        if source_record is None:
-            raise HTTPException(status_code=404, detail="User-provided source image not found")
-        source_path = _asset_path(source_record)
-        if not source_path.is_file() or hashlib.sha256(source_path.read_bytes()).hexdigest() != source_record.sha256:
-            raise HTTPException(status_code=409, detail="Source image integrity check failed")
-        source = load_image(source_path.read_bytes())
-    try:
-        output = encode_png(create_asset(kind, template, title, caption, payload.get("background"),
-            payload.get("accent"), source, payload.get("device_frame") is True, float(font_scale),
-            settings.creative_font_path))
-        validation = verify_asset(output, kind)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    record_json = _persist_asset(db, application_id, kind, output,
-        {"origin": "deterministic-local-render", "template": template, "source_asset_id": source_id,
-         "caption_locale": locale, "font_scale": font_scale,
-         "licensed_font_configured": bool(settings.creative_font_path), "capture_type": "marketing-design-only"})
-    record = db.get(AssetVersion, record_json["id"])
-    for finding in validation["findings"]:
-        db.add(AssetValidationFinding(asset_version_id=record.id, **finding))
-    db.commit()
-    record_json["validation"] = validation
-    return record_json
-
-
-@router.post("/applications/{application_id}/assets/{asset_id}/approve")
-def approve_creative_asset(application_id: str, asset_id: str,
-                           db: Session = Depends(get_db), approved_by: str = Depends(current_user)) -> dict:
-    asset = db.scalar(select(AssetVersion).where(AssetVersion.id == asset_id,
-        AssetVersion.application_id == application_id))
-    if asset is None:
-        raise HTTPException(status_code=404, detail="Asset not found")
-    path = _asset_path(asset)
-    if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != asset.sha256:
-        raise HTTPException(status_code=409, detail="Asset changed or failed checksum verification")
-    findings = list(db.scalars(select(AssetValidationFinding).where(AssetValidationFinding.asset_version_id == asset.id)))
-    if any(item.severity == "error" for item in findings):
-        raise HTTPException(status_code=409, detail="Resolve technical validation errors before approval")
-    now = datetime.now(UTC)
-    changed = db.execute(update(AssetVersion).where(AssetVersion.id == asset.id,
-        AssetVersion.sha256 == asset.sha256, AssetVersion.approved_sha256.is_(None))
-        .values(approved_sha256=asset.sha256).execution_options(synchronize_session=False)).rowcount
-    if changed != 1:
-        db.rollback()
-        raise HTTPException(status_code=409, detail="Asset approval changed concurrently")
-    db.add(AssetApproval(asset_version_id=asset.id, approved_by=approved_by, sha256=asset.sha256, created_at=now))
-    db.commit()
-    asset.approved_sha256 = asset.sha256
-    return _asset_json(asset, db)
-
-
-@router.get("/applications/{application_id}/assets/{asset_id}/download")
-def download_creative_asset(application_id: str, asset_id: str,
-                            db: Session = Depends(get_db), _: str = Depends(current_user)) -> FileResponse:
-    asset = db.scalar(select(AssetVersion).where(AssetVersion.id == asset_id,
-        AssetVersion.application_id == application_id))
-    if asset is None:
-        raise HTTPException(status_code=404, detail="Asset not found")
-    path = _asset_path(asset)
-    if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != asset.sha256:
-        raise HTTPException(status_code=409, detail="Asset checksum verification failed")
-    return FileResponse(path, media_type="image/png", filename=f"{asset.kind}-{asset.sha256[:12]}.png")
-
-
-@router.post("/applications/{application_id}/screenshot-captures", status_code=status.HTTP_201_CREATED)
-def run_screenshot_capture(application_id: str, payload: dict,
-                           db: Session = Depends(get_db), _: str = Depends(current_user)) -> dict:
-    app = _application(db, application_id)
-    scenario = db.scalar(select(ScreenshotScenario).where(
-        ScreenshotScenario.id == payload.get("scenario_id"), ScreenshotScenario.application_id == application_id))
-    artifact = db.scalar(select(BuildArtifact).where(BuildArtifact.id == payload.get("artifact_id")))
-    if scenario is None or artifact is None:
-        raise HTTPException(status_code=404, detail="Scenario or build artifact not found")
-    build = db.get(BuildJob, artifact.job_id)
-    if build is None or build.application_id != application_id or artifact.artifact_type != "apk":
-        raise HTTPException(status_code=422, detail="Capture requires an APK belonging to this application")
-    expected_package = artifact.validation.get("application_id")
-    if (not isinstance(expected_package, str)
-            or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+", expected_package)
-            or (app.package_name and app.package_name != expected_package)):
-        raise HTTPException(status_code=409, detail="APK package identity is unknown or does not match the application")
-    serial = payload.get("device_serial")
-    readiness = detect_adb_devices()
-    device = next((item for item in readiness["devices"] if item["serial"] == serial), None)
-    if not device:
-        raise HTTPException(status_code=409, detail="Select an online ADB device explicitly")
-    if device["profile"] == "physical" and payload.get("confirm_physical_device") is not True:
-        raise HTTPException(status_code=409, detail="Physical device capture requires explicit confirmation; disposable emulators are preferred")
-    adb = readiness["adb_path"]
-    if not adb:
-        raise HTTPException(status_code=503, detail="ADB is unavailable")
-    emulator = db.scalar(select(EmulatorProfile).where(EmulatorProfile.adb_serial == serial))
-    if emulator is None:
-        emulator = EmulatorProfile(name=f"{device['profile']} {serial}", adb_serial=serial, disposable=device["disposable"])
-        db.add(emulator)
-        db.flush()
-    device_profile = {"id": emulator.id, "serial": serial, "profile": device["profile"], "disposable": device["disposable"]}
-    capture = CaptureJob(application_id=application_id, artifact_sha256=artifact.sha256,
-        source_commit_sha=build.commit_sha, device_profile=device_profile,
-        scenario_id=scenario.id, status="running")
-    db.add(capture); db.commit(); db.refresh(capture)
-    captured_assets = []
-    deadline = datetime.now(UTC) + timedelta(seconds=180)
-
-    def adb_run(*args: str, timeout: int = 10, binary: bool = False):
-        if datetime.now(UTC) > deadline:
-            raise TimeoutError("Screenshot scenario exceeded its execution deadline")
-        result = subprocess.run([adb, "-s", serial, *args], capture_output=True, timeout=timeout, check=False)
-        if result.returncode != 0:
-            raise RuntimeError("ADB action failed")
-        return result.stdout if binary else result.stdout.decode("utf-8", errors="replace")
-
-    def check_cancelled() -> None:
-        with db.get_bind().connect() as connection:
-            cancelled = connection.execute(select(CaptureJob.cancel_requested).where(CaptureJob.id == capture.id)).scalar_one_or_none()
-        if cancelled:
-            raise InterruptedError("Capture cancellation requested")
-
-    try:
-        if not belongs_to_build(artifact.relative_path, application_id, build.id, artifact.sha256):
-            raise RuntimeError("APK storage identity does not match its build record")
-        apk_path = verified_path(Path(settings.build_artifact_dir), artifact.relative_path, artifact.sha256)
-        if apk_path.stat().st_size > settings.max_build_artifact_mb * 1024 * 1024:
-            raise RuntimeError("APK exceeds the configured installation limit")
-        adb_run("install", "-r", str(apk_path), timeout=60)
-        installed_path = adb_run("shell", "pm", "path", expected_package).strip()
-        if not installed_path.startswith("package:"):
-            raise RuntimeError("Installed package identity could not be verified")
-        adb_run("shell", "monkey", "-p", expected_package, "1", timeout=15)
-        for action in scenario.actions:
-            check_cancelled()
-            kind = action["type"]
-            if kind == "launch":
-                adb_run("shell", "monkey", "-p", expected_package, "1", timeout=15)
-            elif kind == "wait":
-                import time
-                time.sleep(action["seconds"])
-            elif kind == "tap":
-                size = adb_run("shell", "wm", "size").strip().split(":")[-1].strip()
-                width, height = (int(part) for part in size.split("x", 1))
-                adb_run("shell", "input", "tap", str(width * action["x"] // 1000), str(height * action["y"] // 1000))
-            elif kind == "swipe":
-                size = adb_run("shell", "wm", "size").strip().split(":")[-1].strip()
-                width, height = (int(part) for part in size.split("x", 1))
-                coords = [width * action[key] // 1000 if key.startswith("x") else height * action[key] // 1000
-                          for key in ("x1", "y1", "x2", "y2")]
-                adb_run("shell", "input", "swipe", *(str(value) for value in coords), str(action["duration_ms"]))
-            elif kind == "back":
-                adb_run("shell", "input", "keyevent", "4")
-            elif kind == "verify_screen":
-                adb_run("shell", "uiautomator", "dump", "/sdcard/playpublish-window.xml", timeout=15)
-                hierarchy = adb_run("shell", "cat", "/sdcard/playpublish-window.xml", timeout=8)
-                if action["text"].casefold() not in hierarchy.casefold():
-                    raise RuntimeError("Expected screen text was not found")
-                adb_run("shell", "rm", "-f", "/sdcard/playpublish-window.xml", timeout=5)
-            elif kind == "capture":
-                data = adb_run("exec-out", "screencap", "-p", timeout=15, binary=True)
-                if not data or len(data) > 12 * 1024 * 1024:
-                    raise RuntimeError("Screenshot was empty or exceeded 12 MiB")
-                load_image(data)
-                validation = verify_asset(data, "actual-gameplay-capture")
-                asset = _persist_asset(db, application_id, "actual-gameplay-capture", data,
-                    {"origin": "selected-adb-device", "apk_sha256": artifact.sha256,
-                     "source_commit_sha": build.commit_sha, "device_profile": capture.device_profile,
-                     "scenario_id": scenario.id, "capture_type": "actual-device-screenshot"})
-                asset_record = db.get(AssetVersion, asset["id"])
-                for finding in validation["findings"]:
-                    db.add(AssetValidationFinding(asset_version_id=asset_record.id, **finding))
-                db.commit()
-                asset["validation"] = validation
-                captured_assets.append(asset)
-            if kind not in {"wait", "verify_screen"}:
-                adb_run("shell", "pidof", expected_package, timeout=5)
-        capture.status = "completed"
-        db.commit()
-    except Exception as exc:
-        capture.status = "cancelled" if isinstance(exc, InterruptedError) else "failed"
-        db.commit()
-        if isinstance(exc, InterruptedError):
-            raise HTTPException(status_code=409, detail="Screenshot capture was cancelled") from exc
-        message = str(exc) if isinstance(exc, (HTTPException, TimeoutError)) else "Capture failed; device output is not exposed."
-        raise HTTPException(status_code=502, detail=message) from exc
-    return {"id": capture.id, "status": capture.status, "artifact_sha256": capture.artifact_sha256,
-            "source_commit_sha": capture.source_commit_sha, "device_profile": capture.device_profile,
-            "scenario_id": scenario.id, "screenshots": captured_assets}
-
-
-@router.get("/applications/{application_id}/screenshot-captures")
-def list_capture_jobs(application_id: str, db: Session = Depends(get_db), _: str = Depends(current_user)) -> list[dict]:
-    _application(db, application_id)
-    return [{"id": job.id, "status": job.status, "artifact_sha256": job.artifact_sha256,
-             "source_commit_sha": job.source_commit_sha, "device_profile": job.device_profile,
-             "scenario_id": job.scenario_id, "cancel_requested": job.cancel_requested}
-            for job in db.scalars(select(CaptureJob).where(CaptureJob.application_id == application_id)
-                                  .order_by(CaptureJob.created_at.desc()).limit(50))]
-
-
-@router.post("/applications/{application_id}/screenshot-captures/{capture_id}/cancel")
-def cancel_capture_job(application_id: str, capture_id: str,
-                       db: Session = Depends(get_db), _: str = Depends(current_user)) -> dict:
-    _application(db, application_id)
-    changed = db.execute(update(CaptureJob).where(CaptureJob.id == capture_id,
-        CaptureJob.application_id == application_id, CaptureJob.status == "running",
-        CaptureJob.cancel_requested.is_(False)).values(cancel_requested=True)
-        .execution_options(synchronize_session=False)).rowcount
-    if changed != 1:
-        raise HTTPException(status_code=409, detail="Capture is no longer running or was already cancelled")
-    db.commit()
-    return {"id": capture_id, "cancel_requested": True}
-
-
-@router.get("/applications/{application_id}/assets/export")
-def export_approved_assets(application_id: str, db: Session = Depends(get_db), _: str = Depends(current_user)) -> StreamingResponse:
-    _application(db, application_id)
-    assets = list(db.scalars(select(AssetVersion).where(
-        AssetVersion.application_id == application_id,
-        AssetVersion.approved_sha256 == AssetVersion.sha256).order_by(AssetVersion.created_at)))
-    if not assets:
-        raise HTTPException(status_code=404, detail="No approved assets are available to export")
-    if len(assets) > 40 or sum(item.size_bytes for item in assets) > 100 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="Approved asset export exceeds bounded ZIP limits")
-    output = io.BytesIO()
-    manifest = []
-    with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
-        for asset in assets:
-            path = _asset_path(asset)
-            data = path.read_bytes()
-            if hashlib.sha256(data).hexdigest() != asset.sha256:
-                raise HTTPException(status_code=409, detail="An asset failed checksum verification")
-            archive.writestr(f"{asset.kind}/{asset.sha256}.png", data)
-            manifest.append({"kind": asset.kind, "sha256": asset.sha256, "provenance": asset.provenance})
-        archive.writestr("manifest.json", json.dumps(manifest, sort_keys=True, indent=2))
-    return StreamingResponse(iter([output.getvalue()]), media_type="application/zip",
-        headers={"Content-Disposition": f"attachment; filename=playpublish-{application_id}-assets.zip"})
 
 
 @router.post("/applications", response_model=ApplicationRead, status_code=status.HTTP_201_CREATED)
@@ -1811,12 +1362,10 @@ def _listing_version_json(version: StoreListingVersion, findings: list[ListingVa
         "source_commit_sha": version.source_commit_sha,
         "analysis_report_id": version.analysis_report_id,
         "confirmed_facts_snapshot": version.confirmed_facts_snapshot,
-        "provider_facts_snapshot": version.provider_facts_snapshot,
         "provider": version.provider,
         "model": version.model,
         "prompt_version": version.prompt_version,
         "content_sha256": version.content_sha256,
-        "provenance_verified": version.provenance_verified,
         "findings": [
             {"severity": finding.severity, "code": finding.code, "message": finding.message, "field_name": finding.field_name}
             for finding in (findings or [])
@@ -1851,15 +1400,6 @@ def _listing_hash(content: dict) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def _allocate_listing_version(db: Session, draft_id: str) -> int:
-    allocated = db.scalar(update(StoreListingDraft).where(StoreListingDraft.id == draft_id)
-                          .values(next_version_number=StoreListingDraft.next_version_number + 1)
-                          .returning(StoreListingDraft.next_version_number))
-    if allocated is None:
-        raise HTTPException(status_code=409, detail="Could not allocate listing version")
-    return allocated - 1
-
-
 def _recover_abandoned_generations(db: Session) -> None:
     """Settle expired provider reservations once after a worker/server interruption."""
     now = datetime.now(UTC)
@@ -1873,7 +1413,6 @@ def _recover_abandoned_generations(db: Session) -> None:
         changed = db.execute(update(AIGenerationJob).where(
             AIGenerationJob.id == job.id, AIGenerationJob.status == "running",
             AIGenerationJob.reservation_expires_at < now,
-            AIGenerationJob.reservation_owner == job.reservation_owner,
         ).values(status="failed", error="Generation lease expired; estimated reserved cost was retained.",
                  completed_at=now, cost_usd=amount, cost_is_estimate=True, usage_reported=False,
                  reservation_usd=0.0, reservation_owner=None, reservation_expires_at=None)
@@ -2005,11 +1544,6 @@ def generate_store_listing(
     supplied_key = idempotency_key or os.urandom(16).hex()
     stored_key = hashlib.sha256(f"{application.id}:{supplied_key}".encode()).hexdigest()
     request_fingerprint = _listing_hash({"locale": payload.locale, "facts": facts, "mode": mode, "model": model})
-    # Freeze the exact provenance before any network request; subsequent profile edits cannot
-    # change the source facts attached to the listing produced by this provider call.
-    profile_snapshot = json.loads(json.dumps(profile.facts))
-    snapshot_commit_sha = profile.source_commit_sha
-    snapshot_report_id = profile.analysis_report_id
     replay = _generation_replay(db, stored_key, request_fingerprint)
     if replay is not None:
         return replay
@@ -2054,7 +1588,6 @@ def generate_store_listing(
             return replay
         raise HTTPException(status_code=409, detail="Generation idempotency reservation conflicted; retry with the same key") from None
     db.refresh(job)
-    reservation_owner = job.reservation_owner
     input_tokens = output_tokens = 0
     provider_invoked = False
     try:
@@ -2062,10 +1595,10 @@ def generate_store_listing(
             provider_invoked = True
             content, input_tokens, output_tokens = generate_openai(facts, payload.locale)
         else:
-            content = mock_listing(facts)
+            content = mock_listing(profile.facts)
             input_tokens = output_tokens = 0
         content = sanitize_listing(content)
-        findings = validate_listing(content, profile_snapshot)
+        findings = validate_listing(content, profile.facts)
         draft = db.scalar(select(StoreListingDraft).where(
             StoreListingDraft.application_id == application.id
         ).order_by(StoreListingDraft.updated_at.desc()))
@@ -2084,13 +1617,12 @@ def generate_store_listing(
             draft.analysis_report_id = profile.analysis_report_id
             draft.model = model
             draft.prompt_version = PROMPT_VERSION
-        version_number = _allocate_listing_version(db, draft.id)
+        previous = db.scalar(select(func.max(StoreListingVersion.version_number)).where(StoreListingVersion.draft_id == draft.id)) or 0
         version = StoreListingVersion(
-            draft_id=draft.id, job_id=job.id, version_number=version_number,
+            draft_id=draft.id, job_id=job.id, version_number=previous + 1,
             locale=payload.locale, content=content.model_dump(), application_id=application.id,
-            source_commit_sha=snapshot_commit_sha, analysis_report_id=snapshot_report_id,
-            confirmed_facts_snapshot=profile_snapshot, provenance_verified=True, provider=mode, model=model,
-            provider_facts_snapshot=json.loads(json.dumps(facts)),
+            source_commit_sha=profile.source_commit_sha, analysis_report_id=profile.analysis_report_id,
+            confirmed_facts_snapshot=json.loads(json.dumps(profile.facts)), provider=mode, model=model,
             prompt_version=PROMPT_VERSION, content_sha256=_listing_hash(content.model_dump()),
         )
         db.add(version)
@@ -2100,25 +1632,15 @@ def generate_store_listing(
         db.add(StoreListingLocalization(version_id=version.id, locale=payload.locale,
                                         content=content.model_dump(), status="draft"))
         usage_reported = mode == "openai" and (input_tokens > 0 or output_tokens > 0)
-        reported_estimate = (estimate_generation_cost(input_tokens, output_tokens, model)
-                             * (settings.ai_max_retries + 1)) if usage_reported else 0.0
-        cost = max(reservation, reported_estimate) if mode == "openai" and not usage_reported else reported_estimate
-        if mode == "openai" and usage_reported:
-            cost = reported_estimate
+        cost = (estimate_generation_cost(input_tokens, output_tokens, model) if usage_reported else reservation) if mode == "openai" else 0.0
         if cost > settings.ai_max_generation_cost_usd:
             raise RuntimeError("Actual generation cost exceeded configured per-generation limit")
-        now = datetime.now(UTC)
-        settled = db.execute(update(AIGenerationJob).where(
-            AIGenerationJob.id == job.id, AIGenerationJob.status == "running",
-            AIGenerationJob.reservation_owner == reservation_owner,
-            (AIGenerationJob.reservation_expires_at.is_(None) | (AIGenerationJob.reservation_expires_at >= now)),
-        ).values(status="completed", input_tokens=input_tokens, output_tokens=output_tokens,
-                 cost_usd=cost, cost_is_estimate=mode == "openai", usage_reported=usage_reported,
-                 completed_at=now, reservation_usd=0.0, reservation_owner=None,
-                 reservation_expires_at=None).execution_options(synchronize_session=False)).rowcount
-        if settled != 1:
-            db.rollback()
-            raise HTTPException(status_code=409, detail="Generation reservation expired or was recovered; result was discarded")
+        job.status, job.input_tokens, job.output_tokens = "completed", input_tokens, output_tokens
+        job.cost_usd, job.cost_is_estimate, job.completed_at = cost, mode == "openai", datetime.now(UTC)
+        job.usage_reported = usage_reported
+        job.reservation_usd = 0.0
+        job.reservation_owner = None
+        job.reservation_expires_at = None
         if mode == "openai":
             db.execute(update(AIUsageMonth).where(AIUsageMonth.month == month).values(
                 reserved_usd=case((AIUsageMonth.reserved_usd < reservation, 0.0), else_=AIUsageMonth.reserved_usd - reservation),
@@ -2128,7 +1650,6 @@ def generate_store_listing(
                              output_tokens=output_tokens, cost_usd=cost, mode=mode,
                              cost_is_estimate=mode == "openai"))
         db.commit()
-        db.refresh(job)
         db.refresh(version)
         persisted_findings = list(db.scalars(select(ListingValidationFinding).where(ListingValidationFinding.version_id == version.id)))
         return {"job": _generation_job_json(job),
@@ -2136,24 +1657,24 @@ def generate_store_listing(
     except Exception as exc:
         db.rollback()
         failed = db.get(AIGenerationJob, job.id)
-        failure_cost = (
-            max(reservation, estimate_generation_cost(input_tokens, output_tokens, model)
-                * (settings.ai_max_retries + 1))
-            if provider_invoked else 0.0
-        )
-        owned = db.execute(update(AIGenerationJob).where(
-            AIGenerationJob.id == job.id, AIGenerationJob.status == "running",
-            AIGenerationJob.reservation_owner == reservation_owner,
-        ).values(status="failed", error="Generation failed; check AI configuration and retry.",
-                 completed_at=datetime.now(UTC), input_tokens=input_tokens, output_tokens=output_tokens,
-                 cost_usd=failure_cost,
-                 cost_is_estimate=provider_invoked, usage_reported=provider_invoked and bool(input_tokens or output_tokens),
-                 reservation_usd=0.0, reservation_owner=None, reservation_expires_at=None)
-                              .execution_options(synchronize_session=False)).rowcount
-        if failed and owned == 1:
+        if failed:
+            failed.status = "failed"
+            failed.error = "Generation failed; check AI configuration and retry."
+            failed.completed_at = datetime.now(UTC)
+            failed.input_tokens, failed.output_tokens = input_tokens, output_tokens
+            failed.cost_usd = (
+                estimate_generation_cost(input_tokens, output_tokens, model)
+                if input_tokens or output_tokens
+                else reservation if provider_invoked else 0.0
+            )
+            failed.cost_is_estimate = provider_invoked
+            failed.usage_reported = provider_invoked and bool(input_tokens or output_tokens)
+            failed.reservation_usd = 0.0
+            failed.reservation_owner = None
+            failed.reservation_expires_at = None
             db.add(AIUsageRecord(job_id=job.id, month=month, model=model,
                                  input_tokens=input_tokens, output_tokens=output_tokens,
-                                 cost_usd=failure_cost, mode=mode,
+                                 cost_usd=failed.cost_usd, mode=mode,
                                  cost_is_estimate=failed.cost_is_estimate))
             if mode == "openai" and reservation:
                 db.execute(update(AIUsageMonth).where(AIUsageMonth.month == month).values(
@@ -2161,7 +1682,7 @@ def generate_store_listing(
                         (AIUsageMonth.reserved_usd < reservation, 0.0),
                         else_=AIUsageMonth.reserved_usd - reservation,
                     ),
-                    spent_usd=AIUsageMonth.spent_usd + failure_cost,
+                    spent_usd=AIUsageMonth.spent_usd + failed.cost_usd,
                 ))
             db.commit()
         if isinstance(exc, HTTPException):
@@ -2261,15 +1782,14 @@ def create_listing_version(
         raise HTTPException(status_code=404, detail="Listing version not found")
     content = sanitize_listing(ListingContent.model_validate(payload.model_dump()))
     draft = db.get(StoreListingDraft, source.draft_id)
-    version_number = _allocate_listing_version(db, draft.id)
+    latest = db.scalar(select(func.max(StoreListingVersion.version_number)).where(StoreListingVersion.draft_id == draft.id)) or 0
     version = StoreListingVersion(
-        draft_id=draft.id, job_id=None, version_number=version_number, locale=source.locale,
+        draft_id=draft.id, job_id=None, version_number=latest + 1, locale=source.locale,
         content=content.model_dump(), application_id=source.application_id,
         source_commit_sha=source.source_commit_sha, analysis_report_id=source.analysis_report_id,
         confirmed_facts_snapshot=json.loads(json.dumps(source.confirmed_facts_snapshot)),
-        provider_facts_snapshot=json.loads(json.dumps(source.provider_facts_snapshot)) if source.provider_facts_snapshot else None,
         provider=source.provider, model=source.model, prompt_version=source.prompt_version,
-        content_sha256=_listing_hash(content.model_dump()), provenance_verified=source.provenance_verified,
+        content_sha256=_listing_hash(content.model_dump()),
     )
     db.add(version)
     db.flush()
@@ -2296,7 +1816,6 @@ def export_store_listing(
             "analysis_report_id": version.analysis_report_id, "model": version.model,
             "provider": version.provider, "prompt_version": version.prompt_version,
             "confirmed_facts_snapshot": version.confirmed_facts_snapshot,
-        "provider_facts_snapshot": version.provider_facts_snapshot,
             "content_sha256": version.content_sha256,
             "version": _listing_version_json(version, list(db.scalars(select(ListingValidationFinding).where(ListingValidationFinding.version_id == version.id)))),
             "published": False}

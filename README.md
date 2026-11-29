@@ -1,6 +1,6 @@
 # PlayPublish AI
 
-Local-first workspace for preparing Android game releases for Google Play. Phase 4 stabilization merged into `main` at `bdaf91c` (PR #7). Phase 5 creative asset work is in progress on `phase-5-creative-assets-generator`. The real Android build integration job was skipped, so no real APK/AAB has yet been built through the application. Store listings and creative assets are never published automatically.
+Local-first workspace for preparing Android game releases for Google Play. Phase 4 merged into `main` through PR #6 at `0749d29`. Phase 4 stabilization is underway on `phase-4-stabilization`; Phase 5 remains paused until stabilization passes CI and review. The real Android integration job was skipped, so no real APK/AAB has yet been built through the application. Store listings are drafts and are never published automatically.
 
 ## Requirements
 
@@ -76,12 +76,6 @@ The GitHub client sends requests only to the fixed `api.github.com` host, disabl
 
 Static analysis cannot prove runtime behavior, complete data collection, SDK provider practices, or legal compliance. Inferred and unknown findings require human review before Play Console declarations.
 
-## Creative assets (Phase 5)
-
-Open an application and select **Creative assets** to create local PNG icons, feature graphics, and marketing layouts from six deterministic templates. You can upload a user-provided image, keep it as a separate original, and use it as a source layer. Generated artwork and actual ADB captures carry separate provenance. Assets are stored immutably by SHA-256, checked on download, can be approved against that checksum, and approved assets can be exported as a ZIP with a manifest.
-
-ADB readiness lists connected devices, with emulator candidates first. Screenshot scenarios accept only bounded structured actions; select a validated APK and a device explicitly before capture. Capture installs only that APK's package and never uninstalls apps. Actual device capture requires local ADB, a verified APK built for the application, a connected device, and a scenario. If those are unavailable, deterministic image generation remains available; generated canvases are not gameplay screenshots. Technical image checks do not indicate Google Play policy approval. See the current [Play Console preview asset requirements](https://support.google.com/googleplay/android-developer/answer/9866151?hl=en).
-
 ## Validation
 
 ```powershell
@@ -94,7 +88,7 @@ npm test
 npm run build
 ```
 
-CI runs actionlint, backend tests and Ruff, a PostgreSQL 16 migration/API integration test, frontend tests and production build, Docker image builds, and Docker Compose startup/dashboard/health/login smoke checks. A required-checks job fails if any standard job is missing, skipped, or failed. Phase 4 stabilization PR #7's Actions run #45 passed these standard checks. The separately gated Android acceptance summary reports `SKIPPED` when fixture/toolchain inputs are absent; that result is not a passing real-build test. To run PostgreSQL integration locally, set `TEST_POSTGRES_URL` to a disposable test database. Tests use isolated databases and do not alter the configured application database.
+CI runs actionlint, backend tests and Ruff, a PostgreSQL 16 migration/API integration test, frontend tests and production build, Docker image builds, and Docker Compose startup/dashboard/health/login smoke checks. A required-checks job fails if any standard job is missing, skipped, or failed. Phase 4 stabilization PR #7's Actions run #43 passed these standard checks. The separately gated Android acceptance summary reports `SKIPPED` when fixture/toolchain inputs are absent; that result is not a passing real-build test. To run PostgreSQL integration locally, set `TEST_POSTGRES_URL` to a disposable test database. Tests use isolated databases and do not alter the configured application database.
 
 The real Android build acceptance job can be run manually with GitHub Actions `workflow_dispatch`; it requires approved repository variables `ANDROID_FIXTURE_REPOSITORY`, `ANDROID_FIXTURE_COMMIT_SHA`, `ANDROID_TOOLCHAIN_IMAGE`, and `ANDROID_VALIDATOR_BASE`. The administrator-provisioned toolchain workflow is described in [build-worker/README.md](build-worker/README.md). CI checks pinned image digests, builds wrappers, and exercises live GitHub acquisition plus actual APK/AAB builds at the selected immutable commit. Machine-readable reports and APK/AAB artifacts are retained for review without keys or credentials. The job is skipped if its approved inputs are absent; this repository has not yet recorded a successful real build run.
 
