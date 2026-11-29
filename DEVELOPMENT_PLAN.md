@@ -118,7 +118,7 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 - [x] Implement deterministic metadata checks; keep generated text editable until human approval.
 - [x] Add the Store Listings dashboard, fact editor, character counters, validation warnings, history, approval, and local JSON export.
 - [x] Run the backend suite (75 passed, 3 skipped), Ruff, Python compilation, and frontend production build locally.
-- [ ] Run PostgreSQL and Docker CI checks; this machine has no Docker executable or `TEST_POSTGRES_URL`, so those checks require GitHub Actions.
+- [ ] Run PostgreSQL and Docker CI checks; this machine has no Docker executable or `TEST_POSTGRES_URL`, and GitHub currently reports no checks for PR #6.
 - [ ] Run configured Android acceptance; the fixture/toolchain inputs are still gated and not configured.
 - [ ] Live OpenAI API call; `OPENAI_API_KEY` is not configured, and automated tests use an isolated fake provider.
-- [ ] Create a separate Phase 4 PR and do not merge without approval.
+- [x] Open separate Phase 4 [PR #6](https://github.com/DEEPANCHAKKARAVARTHIJ/PlayPublish-AI/pull/6); leave unmerged pending review.
