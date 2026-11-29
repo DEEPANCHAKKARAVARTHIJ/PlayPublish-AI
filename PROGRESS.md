@@ -46,7 +46,7 @@ Implementation is in progress on `phase-3-android-build-engine`.
 - Improved module/flavor analyzer evidence handling, comment filtering, analyzer-version cache keys, and build-target validation against analyzed application modules.
 - No local GitHub token, Docker daemon, Android SDK, or Gradle installation is available in this environment. Private repository API validation and a real Android build have not been verified here. No software or SDK licenses were installed/accepted.
 - Phase 3 local validation: backend suite `30 passed, 1 skipped`; Ruff passed; Python compilation passed; frontend production build passed. The test warning is the existing Starlette/httpx deprecation notice.
-- Docker image builds and Compose smoke validation are running in the PR workflow; Docker is not installed on this machine. The initial PR CI attempt exposed three backend regressions, which were fixed locally; the updated commit is awaiting a fresh CI run.
+- The initial PR CI attempts exposed analyzer redaction, legacy worker recovery, and empty Compose worker-image validation regressions; all were fixed. The latest PR CI run passed backend tests, Ruff, both Docker image builds, frontend production build, PostgreSQL integration, and Docker Compose startup/API smoke checks. Docker is not installed on this machine, so those Docker checks ran in GitHub Actions.
 
 ### Security boundaries
 
