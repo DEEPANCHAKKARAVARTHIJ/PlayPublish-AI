@@ -22,8 +22,9 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 
 | Phase | Scope | Status |
 | --- | --- | --- |
-| 1 | Architecture, backend foundation, persistence, dashboard shell, local development, workflow model, CI, mock publishing path | Implemented locally; remote PR pending |
-| 2 | GitHub integration and evidence-backed Android project analysis | Planned |
+| 1 | Architecture, backend foundation, persistence, dashboard shell, local development, workflow model, CI, mock publishing path | On `main` at `0fef206` |
+| 1.1 | Test isolation, migrations, authentication, atomic workflow transitions, local-only defaults, URL/security hardening, CI validation | Implemented on `phase-1.1-foundation-hardening`; PR pending |
+| 2 | GitHub integration and evidence-backed Android project analysis | Planned after Phase 1.1 is reviewed and merged |
 | 3 | Isolated Android builds, signing boundary, AAB validation | Planned |
 | 4 | Accurate store listing and ASO drafts | Planned |
 | 5 | Emulator capture and real gameplay assets | Planned |
@@ -44,4 +45,19 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 - [x] Local environment template, Docker Compose, and CI workflow
 - [x] Pytest workflow coverage
 - [x] Confirm dependency install, run backend tests/lint, and build the frontend
-- [ ] Publish branch and pull request (requires remote repository)
+- [x] Phase 1 is available on `main` at commit `0fef206`
+
+## Phase 1.1 acceptance
+
+- [x] Tests construct an app with a private temporary database; no destructive operations touch the configured application database
+- [x] Alembic initial migration creates new schemas and adopts the Phase 1 schema while preserving existing rows
+- [x] Psycopg 3 driver configured for PostgreSQL URLs
+- [x] Local password authentication, signed expiring bearer tokens, and protected API routes
+- [x] Approval identity comes from the authenticated token; approval transitions use conditional atomic updates
+- [x] Concurrent workflow starts are protected by an application-scoped unique idempotency constraint
+- [x] Local API and frontend defaults bind to loopback; Compose published ports bind to loopback
+- [x] GitHub URL input is restricted to canonical HTTPS repository URLs
+- [x] Git and Docker ignore rules exclude credentials, signing material, databases, and private artifacts
+- [x] CI runs tests, Ruff, `npm ci`, frontend build, and Docker builds
+- [x] Workflow steps have explicit persisted order
+- [ ] Open Phase 1.1 pull request and await review; do not merge

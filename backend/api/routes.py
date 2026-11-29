@@ -3,6 +3,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
+from backend.api.auth import current_user
 from backend.api.schemas import (
     ApplicationCreate,
     ApplicationRead,
@@ -23,7 +24,11 @@ def health() -> dict[str, str]:
 
 
 @router.post("/applications", response_model=ApplicationRead, status_code=status.HTTP_201_CREATED)
-def create_application(payload: ApplicationCreate, db: Session = Depends(get_db)) -> Application:
+def create_application(
+    payload: ApplicationCreate,
+    db: Session = Depends(get_db),
+    _: str = Depends(current_user),
+) -> Application:
     app = Application(name=payload.name, repository_url=str(payload.repository_url))
     db.add(app)
     db.commit()
@@ -32,7 +37,9 @@ def create_application(payload: ApplicationCreate, db: Session = Depends(get_db)
 
 
 @router.get("/applications", response_model=list[ApplicationRead])
-def list_applications(db: Session = Depends(get_db)) -> list[Application]:
+def list_applications(
+    db: Session = Depends(get_db), _: str = Depends(current_user)
+) -> list[Application]:
     return list(db.scalars(select(Application).order_by(Application.created_at.desc())))
 
 
@@ -42,7 +49,10 @@ def list_applications(db: Session = Depends(get_db)) -> list[Application]:
     status_code=status.HTTP_202_ACCEPTED,
 )
 def run_mock_workflow(
-    application_id: str, payload: WorkflowStart, db: Session = Depends(get_db)
+    application_id: str,
+    payload: WorkflowStart,
+    db: Session = Depends(get_db),
+    _: str = Depends(current_user),
 ) -> WorkflowRun:
     app = db.get(Application, application_id)
     if app is None:
@@ -65,7 +75,9 @@ def run_mock_workflow(
 
 
 @router.get("/workflows/{workflow_id}", response_model=WorkflowRead)
-def get_workflow(workflow_id: str, db: Session = Depends(get_db)) -> WorkflowRun:
+def get_workflow(
+    workflow_id: str, db: Session = Depends(get_db), _: str = Depends(current_user)
+) -> WorkflowRun:
     run = db.scalar(
         select(WorkflowRun)
         .where(WorkflowRun.id == workflow_id)
@@ -82,6 +94,7 @@ def approve_workflow(
     approval_id: str,
     payload: ApprovalDecision,
     db: Session = Depends(get_db),
+    decided_by: str = Depends(current_user),
 ) -> WorkflowRun:
     run = db.scalar(
         select(WorkflowRun)
@@ -93,8 +106,11 @@ def approve_workflow(
     )
     if run is None or approval is None:
         raise HTTPException(status_code=404, detail="Workflow or approval not found")
-    if approval.status != "pending":
+    if not decide_approval(db, run, approval, payload.approved, decided_by):
         raise HTTPException(status_code=409, detail="Approval has already been decided")
-    decide_approval(db, run, approval, payload.approved, payload.decided_by)
-    db.refresh(run)
-    return run
+    return db.scalar(
+        select(WorkflowRun)
+        .where(WorkflowRun.id == workflow_id)
+        .options(selectinload(WorkflowRun.steps), selectinload(WorkflowRun.approvals))
+        .execution_options(populate_existing=True)
+    )

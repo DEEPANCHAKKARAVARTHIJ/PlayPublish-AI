@@ -1,58 +1,260 @@
+import hashlib
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, inspect, select
+from sqlalchemy.orm import Session
 
-from backend.database.db import Base, engine
-from backend.main import app
-
-
-def setup_function() -> None:
-    Base.metadata.drop_all(bind=engine)
-    Base.metadata.create_all(bind=engine)
+from backend.database.models import Approval, WorkflowEvent
+from backend.main import create_app
 
 
-def test_mock_workflow_persists_checkpoint_and_requires_approval() -> None:
-    with TestClient(app) as client:
-        created = client.post(
-            "/api/v1/applications",
-            json={
-                "name": "Sample game",
-                "repository_url": "https://github.com/example/sample-game",
-            },
+@pytest.fixture
+def client(tmp_path):
+    database_file = tmp_path / "phase-1.1-test.db"
+    application = create_app(
+        database_url=f"sqlite:///{database_file.as_posix()}",
+        auth_username="developer",
+        auth_password="test-only-password",
+        auth_secret="test-only-secret-that-is-long-enough-0001",
+    )
+    with TestClient(application) as test_client:
+        yield test_client
+
+
+@pytest.fixture
+def headers(client):
+    result = client.post(
+        "/api/v1/auth/login",
+        json={"username": "developer", "password": "test-only-password"},
+    )
+    assert result.status_code == 200
+    return {"Authorization": f"Bearer {result.json()['access_token']}"}
+
+
+def create_app_record(client, headers, repository_url="https://github.com/example/sample-game"):
+    result = client.post(
+        "/api/v1/applications",
+        headers=headers,
+        json={"name": "Sample game", "repository_url": repository_url},
+    )
+    assert result.status_code == 201, result.text
+    return result.json()
+
+
+def test_api_requires_login_and_login_issues_a_valid_bearer_token(client, headers):
+    assert client.get("/api/v1/applications").status_code == 401
+    assert client.get("/api/v1/applications", headers=headers).status_code == 200
+    assert client.get("/api/v1/health").status_code == 200
+    invalid_login = client.post(
+        "/api/v1/auth/login", json={"username": "developer", "password": "wrong"}
+    )
+    assert invalid_login.status_code == 401
+
+
+def test_mock_workflow_persists_ordered_steps_and_auth_derived_approval_identity(client, headers):
+    app_record = create_app_record(client, headers)
+    started = client.post(
+        f"/api/v1/applications/{app_record['id']}/workflows/mock-publish",
+        headers=headers,
+        json={"idempotency_key": "sample-run-0001"},
+    )
+    assert started.status_code == 202
+    workflow = started.json()
+    assert workflow["status"] == "waiting_approval"
+    assert [step["order_index"] for step in workflow["steps"]] == [0, 1, 2, 3]
+    assert [step["name"] for step in workflow["steps"]] == [
+        "analyze_project",
+        "build_bundle",
+        "validate_compliance",
+        "prepare_release",
+    ]
+
+    approval = workflow["approvals"][0]
+    decision = client.post(
+        f"/api/v1/workflows/{workflow['id']}/approvals/{approval['id']}",
+        headers=headers,
+        json={"approved": False},
+    )
+    assert decision.status_code == 200
+    assert decision.json()["status"] == "failed"
+    with Session(client.app.state.session_factory.kw["bind"]) as session:
+        stored = session.scalar(select(Approval).where(Approval.id == approval["id"]))
+        assert stored.decided_by == "developer"
+
+
+def test_approval_rejects_client_supplied_identity(client, headers):
+    app_record = create_app_record(client, headers)
+    workflow = client.post(
+        f"/api/v1/applications/{app_record['id']}/workflows/mock-publish",
+        headers=headers,
+        json={"idempotency_key": "sample-run-0002"},
+    ).json()
+    approval = workflow["approvals"][0]
+    response = client.post(
+        f"/api/v1/workflows/{workflow['id']}/approvals/{approval['id']}",
+        headers=headers,
+        json={"approved": True, "decided_by": "spoofed-user"},
+    )
+    assert response.status_code == 422
+
+
+def test_concurrent_duplicate_workflow_requests_resolve_to_one_run(client, headers):
+    app_record = create_app_record(client, headers)
+    url = f"/api/v1/applications/{app_record['id']}/workflows/mock-publish"
+    payload = {"idempotency_key": "racing-run-0001"}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(
+            pool.map(lambda _: client.post(url, headers=headers, json=payload), range(2))
         )
-        assert created.status_code == 201
-        app_id = created.json()["id"]
+    assert [response.status_code for response in responses] == [202, 202]
+    assert responses[0].json()["id"] == responses[1].json()["id"]
 
-        started = client.post(
-            f"/api/v1/applications/{app_id}/workflows/mock-publish",
-            json={
-                "idempotency_key": "sample-run-0001",
-            },
+
+def test_concurrent_approval_transition_is_atomic(client, headers):
+    app_record = create_app_record(client, headers)
+    workflow = client.post(
+        f"/api/v1/applications/{app_record['id']}/workflows/mock-publish",
+        headers=headers,
+        json={"idempotency_key": "racing-approval-001"},
+    ).json()
+    approval = workflow["approvals"][0]
+    url = f"/api/v1/workflows/{workflow['id']}/approvals/{approval['id']}"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(
+            pool.map(
+                lambda approved: client.post(url, headers=headers, json={"approved": approved}),
+                [True, False],
+            )
         )
-        assert started.status_code == 202
-        workflow = started.json()
-        assert workflow["status"] == "waiting_approval"
-        assert len(workflow["steps"]) == 4
-        assert workflow["approvals"][0]["status"] == "pending"
-
-        approval = workflow["approvals"][0]
-        decision = client.post(
-            f"/api/v1/workflows/{workflow['id']}/approvals/{approval['id']}",
-            json={"approved": False, "decided_by": "tester"},
+    assert sorted(response.status_code for response in responses) == [200, 409]
+    with Session(client.app.state.session_factory.kw["bind"]) as session:
+        assert (
+            len(
+                session.scalars(
+                    select(WorkflowEvent).where(WorkflowEvent.workflow_id == workflow["id"])
+                ).all()
+            )
+            == 2
         )
-        assert decision.status_code == 200
-        assert decision.json()["status"] == "failed"
 
 
-def test_idempotency_key_returns_existing_workflow() -> None:
-    with TestClient(app) as client:
-        app_id = client.post(
-            "/api/v1/applications",
-            json={
-                "name": "Sample game",
-                "repository_url": "https://github.com/example/sample-game",
-            },
-        ).json()["id"]
-        url = f"/api/v1/applications/{app_id}/workflows/mock-publish"
-        payload = {"idempotency_key": "idempotent-run-001"}
-        first = client.post(url, json=payload).json()
-        second = client.post(url, json=payload).json()
-        assert first["id"] == second["id"]
+@pytest.mark.parametrize(
+    "repository_url",
+    [
+        "http://github.com/owner/repo",
+        "https://github.com.evil.test/owner/repo",
+        "https://user:token@github.com/owner/repo",
+        "https://github.com/owner/repo/tree/main",
+        "https://github.com/owner/%2e%2e",
+        "https://github.com/owner/..",
+        "https://github.com/owner/repo..name",
+        "https://github.com/owner/repo?token=secret",
+        "https://github.com/owner/repo////",
+        "https://github.com/owner%2frepo",
+        "https://github.com:8443/owner/repo",
+    ],
+)
+def test_repository_url_validation_rejects_noncanonical_or_unsafe_urls(
+    client, headers, repository_url
+):
+    response = client.post(
+        "/api/v1/applications",
+        headers=headers,
+        json={"name": "Bad URL", "repository_url": repository_url},
+    )
+    assert response.status_code == 422
+
+
+def test_repository_url_is_canonicalized(client, headers):
+    app_record = create_app_record(client, headers, "https://github.com/example/sample-game.git")
+    assert app_record["repository_url"] == "https://github.com/example/sample-game"
+
+
+def test_test_client_uses_a_private_temp_database_and_preserves_sentinel(tmp_path):
+    sentinel_db = tmp_path / "application.sqlite3"
+    with sqlite3.connect(sentinel_db) as connection:
+        connection.execute("CREATE TABLE sentinel (value TEXT NOT NULL)")
+        connection.execute("INSERT INTO sentinel VALUES ('preserve-me')")
+    before = hashlib.sha256(sentinel_db.read_bytes()).hexdigest()
+    test_db = tmp_path / "isolated-test.sqlite3"
+    application = create_app(
+        database_url=f"sqlite:///{test_db.as_posix()}",
+        auth_username="developer",
+        auth_password="test-only-password",
+        auth_secret="test-only-secret-that-is-long-enough-0002",
+    )
+    with TestClient(application) as isolated_client:
+        assert isolated_client.app.state.database_url == f"sqlite:///{test_db.as_posix()}"
+        assert isolated_client.get("/api/v1/health").status_code == 200
+    assert hashlib.sha256(sentinel_db.read_bytes()).hexdigest() == before
+
+
+def test_alembic_adopts_phase1_schema_without_dropping_existing_records(tmp_path):
+    legacy_db = tmp_path / "legacy-phase1.sqlite3"
+    with sqlite3.connect(legacy_db) as connection:
+        connection.executescript(
+            """
+            CREATE TABLE applications (
+              id VARCHAR(36) PRIMARY KEY, name VARCHAR(120) NOT NULL,
+              repository_url VARCHAR(500) NOT NULL, package_name VARCHAR(255),
+              version_name VARCHAR(80), version_code INTEGER, created_at DATETIME NOT NULL
+            );
+            CREATE TABLE workflow_runs (
+              id VARCHAR(36) PRIMARY KEY, application_id VARCHAR(36) NOT NULL,
+              kind VARCHAR(80) NOT NULL, mode VARCHAR(32) NOT NULL, status VARCHAR(32) NOT NULL,
+              current_step VARCHAR(80), idempotency_key VARCHAR(160) NOT NULL,
+              attempt_count INTEGER NOT NULL, created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL,
+              CONSTRAINT uq_workflow_idempotency_key UNIQUE (idempotency_key)
+            );
+            CREATE TABLE workflow_steps (
+              id VARCHAR(36) PRIMARY KEY, workflow_id VARCHAR(36) NOT NULL,
+              name VARCHAR(80) NOT NULL, status VARCHAR(32) NOT NULL, output JSON,
+              error TEXT, completed_at DATETIME
+            );
+            INSERT INTO applications VALUES
+              ('app-old', 'Old game', 'https://github.com/example/old-game', NULL, NULL, NULL, '2026-01-01');
+            INSERT INTO workflow_runs VALUES
+              ('run-old', 'app-old', 'mock_publish_preparation', 'manual', 'waiting_approval',
+               'human_approval', 'legacy-key-01', 1, '2026-01-01', '2026-01-01');
+            INSERT INTO workflow_steps VALUES
+              ('step-build', 'run-old', 'build_bundle', 'succeeded', NULL, NULL, '2026-01-01'),
+              ('step-analyze', 'run-old', 'analyze_project', 'succeeded', NULL, NULL, '2026-01-01');
+            """
+        )
+    application = create_app(
+        database_url=f"sqlite:///{legacy_db.as_posix()}",
+        auth_username="developer",
+        auth_password="test-only-password",
+        auth_secret="test-only-secret-that-is-long-enough-0003",
+    )
+    with TestClient(application):
+        pass
+    engine = create_engine(f"sqlite:///{legacy_db.as_posix()}")
+    inspector = inspect(engine)
+    assert "alembic_version" in inspector.get_table_names()
+    assert "order_index" in {column["name"] for column in inspector.get_columns("workflow_steps")}
+    assert any(
+        constraint["column_names"] == ["application_id", "idempotency_key"]
+        for constraint in inspector.get_unique_constraints("workflow_runs")
+    )
+    with engine.connect() as connection:
+        assert (
+            connection.exec_driver_sql(
+                "SELECT name FROM applications WHERE id='app-old'"
+            ).scalar_one()
+            == "Old game"
+        )
+        assert (
+            connection.exec_driver_sql(
+                "SELECT idempotency_key FROM workflow_runs WHERE id='run-old'"
+            ).scalar_one()
+            == "legacy-key-01"
+        )
+        migrated_steps = connection.exec_driver_sql(
+            "SELECT name, order_index FROM workflow_steps WHERE workflow_id='run-old' ORDER BY order_index"
+        ).all()
+        assert migrated_steps == [("analyze_project", 0), ("build_bundle", 1)]
+    engine.dispose()

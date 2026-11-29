@@ -1,6 +1,6 @@
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session, selectinload
 
 from backend.database.models import (
@@ -45,11 +45,12 @@ def start_mock_workflow(
     )
     db.add(run)
     db.flush()
-    for name in PREPARATION_STEPS:
+    for order_index, name in enumerate(PREPARATION_STEPS):
         db.add(
             WorkflowStep(
                 workflow_id=run.id,
                 name=name,
+                order_index=order_index,
                 status="succeeded",
                 output={
                     "mock": True,
@@ -78,11 +79,41 @@ def start_mock_workflow(
 
 def decide_approval(
     db: Session, run: WorkflowRun, approval: Approval, approved: bool, decided_by: str
-) -> None:
-    approval.status = "approved" if approved else "rejected"
-    approval.decided_by = decided_by
-    approval.decided_at = datetime.now(UTC)
-    run.status = WorkflowStatus.SUCCEEDED if approved else WorkflowStatus.FAILED
-    run.current_step = None
-    _event(db, run, "approval_decision", f"Approval {approval.status} by {decided_by}.")
+) -> bool:
+    decision = "approved" if approved else "rejected"
+    workflow_status = WorkflowStatus.SUCCEEDED if approved else WorkflowStatus.FAILED
+    timestamp = datetime.now(UTC)
+    approval_result = db.execute(
+        update(Approval)
+        .where(
+            Approval.id == approval.id,
+            Approval.workflow_id == run.id,
+            Approval.status == "pending",
+        )
+        .values(status=decision, decided_by=decided_by, decided_at=timestamp)
+    )
+    if approval_result.rowcount != 1:
+        db.rollback()
+        return False
+
+    workflow_result = db.execute(
+        update(WorkflowRun)
+        .where(
+            WorkflowRun.id == run.id,
+            WorkflowRun.status == WorkflowStatus.WAITING_APPROVAL,
+        )
+        .values(status=workflow_status, current_step=None, updated_at=timestamp)
+    )
+    if workflow_result.rowcount != 1:
+        db.rollback()
+        return False
+
+    db.add(
+        WorkflowEvent(
+            workflow_id=run.id,
+            event_type="approval_decision",
+            message=f"Approval {decision} by {decided_by}.",
+        )
+    )
     db.commit()
+    return True

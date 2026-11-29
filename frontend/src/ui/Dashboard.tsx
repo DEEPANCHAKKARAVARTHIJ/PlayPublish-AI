@@ -16,20 +16,43 @@ export default function Dashboard() {
   const [url, setUrl] = useState('')
   const [notice, setNotice] = useState('')
   const [loading, setLoading] = useState(false)
+  const [token, setToken] = useState(() => sessionStorage.getItem('playpublish-session'))
+  const [username, setUsername] = useState('developer')
+  const [password, setPassword] = useState('')
+  const api = (path: string, init: RequestInit = {}) => fetch(`${API}${path}`, {
+    ...init,
+    headers: { ...init.headers, Authorization: `Bearer ${token}` },
+  })
   async function refresh() {
-    try { const res = await fetch(`${API}/applications`); if (res.ok) setApps(await res.json()) }
+    try {
+      const res = await api('/applications')
+      if (res.status === 401) { sessionStorage.removeItem('playpublish-session'); setToken(null); return }
+      if (res.ok) setApps(await res.json())
+    }
     catch { setNotice('API is offline. Start the backend to connect your workspace.') }
   }
-  useEffect(() => { void refresh() }, [])
+  useEffect(() => { if (token) void refresh() }, [token])
+  async function login(event: React.FormEvent) {
+    event.preventDefault(); setLoading(true); setNotice('')
+    try {
+      const res = await fetch(`${API}/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password }) })
+      if (!res.ok) throw new Error((await res.json()).detail ?? 'Sign in failed')
+      const result = await res.json()
+      sessionStorage.setItem('playpublish-session', result.access_token)
+      setPassword(''); setToken(result.access_token)
+    } catch (error) { setNotice(error instanceof Error ? error.message : 'Sign in failed') }
+    finally { setLoading(false) }
+  }
   async function addApplication(event: React.FormEvent) {
     event.preventDefault(); setLoading(true); setNotice('')
     try {
-      const res = await fetch(`${API}/applications`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, repository_url: url }) })
+      const res = await api('/applications', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, repository_url: url }) })
       if (!res.ok) throw new Error((await res.json()).detail ?? 'Could not add application')
       setName(''); setUrl(''); setShowForm(false); setNotice('Application added. Repository analysis is not included in Phase 1.'); await refresh()
     } catch (error) { setNotice(error instanceof Error ? error.message : 'Request failed') }
     finally { setLoading(false) }
   }
+  if (!token) return <div className="login-shell"><form className="login-card" onSubmit={login}><div className="brand-mark"><Boxes size={21}/></div><div className="eyebrow">LOCAL WORKSPACE</div><h1>Sign in to PlayPublish</h1><p>Use the local account configured in your <code>.env</code> file.</p>{notice && <div className="notice"><AlertCircle size={16}/>{notice}</div>}<label>Username<input autoComplete="username" required value={username} onChange={e => setUsername(e.target.value)}/></label><label>Password<input autoComplete="current-password" required type="password" value={password} onChange={e => setPassword(e.target.value)}/></label><button className="primary-button modal-submit" disabled={loading}>{loading ? 'Signing in…' : 'Sign in'}</button></form></div>
   return <div className="shell">
     <aside className="sidebar">
       <a className="brand" href="#"><span className="brand-mark"><Boxes size={20}/></span><span>playpublish<span className="brand-ai">.ai</span><small>ANDROID RELEASE STUDIO</small></span></a>
@@ -37,7 +60,7 @@ export default function Dashboard() {
       {navigation.map(group => <div className="nav-group" key={group.section}><div className="nav-label">{group.section}</div>{group.items.map(([Icon, label]) => <button className={`nav-item ${label === 'Overview' ? 'active' : ''}`} key={label}><Icon size={17}/><span>{label}</span>{label === 'Approval Center' && <b className="nav-count">0</b>}</button>)}</div>)}
       <div className="sidebar-bottom"><button className="nav-item"><Gauge size={17}/><span>API Usage & Costs</span></button><button className="nav-item"><Settings2 size={17}/><span>Settings</span></button><div className="profile"><div className="profile-avatar">JD</div><span>Developer<small>Local account</small></span><ChevronDown size={15}/></div></div>
     </aside>
-    <main className="main"><header className="topbar"><div className="breadcrumbs">Workspace <span>/</span> <strong>Overview</strong></div><div className="top-actions"><button className="icon-button"><CircleHelp size={17}/></button><button className="avatar-small">JD</button></div></header>
+    <main className="main"><header className="topbar"><div className="breadcrumbs">Workspace <span>/</span> <strong>Overview</strong></div><div className="top-actions"><button className="icon-button"><CircleHelp size={17}/></button><button className="avatar-small" title="Sign out" onClick={() => { sessionStorage.removeItem('playpublish-session'); setToken(null) }}>JD</button></div></header>
       <div className="page-content"><div className="welcome-row"><div><div className="eyebrow"><span className="pulse"/> LOCAL WORKSPACE <span className="dot-sep">·</span> PHASE 1</div><h1>Good morning, Developer <span className="wave">✳</span></h1><p className="intro">Your Android releases, in one place. Let’s get your next game ready.</p></div><button className="primary-button" onClick={() => setShowForm(true)}><Plus size={17}/> Add application</button></div>
       {notice && <div className="notice"><AlertCircle size={16}/>{notice}<button onClick={() => setNotice('')}>×</button></div>}
       <section className="hero"><div className="hero-text"><div className="hero-kicker"><Bot size={14}/> YOUR PUBLISHING COPILOT</div><h2>From code to<br/><em>ready for review.</em></h2><p>Add an Android repository to begin. PlayPublish will help you analyze, build, test, and prepare your store release.</p><button className="hero-button" onClick={() => setShowForm(true)}>Get started <ArrowUpRight size={15}/></button></div><div className="hero-graphic"><div className="orbit orbit-one"/><div className="orbit orbit-two"/><div className="graphic-core"><Boxes size={38}/></div><div className="float-card card-analyze"><Code2 size={14}/><span>Project analysis</span><i/></div><div className="float-card card-build"><AppWindow size={14}/><span>Build AAB</span><i/></div><div className="float-card card-release"><ShieldCheck size={14}/><span>Human review</span><i/></div><div className="spark spark-a">✳</div><div className="spark spark-b">✦</div></div><div className="hero-grid"/></section>

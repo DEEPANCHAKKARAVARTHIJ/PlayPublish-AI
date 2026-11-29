@@ -1,12 +1,44 @@
+import re
 from datetime import datetime
 from typing import Any
+from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
 
 class ApplicationCreate(BaseModel):
     name: str = Field(min_length=1, max_length=120)
-    repository_url: HttpUrl
+    repository_url: str = Field(min_length=1, max_length=300)
+
+    @field_validator("repository_url")
+    @classmethod
+    def validate_github_repository_url(cls, value: str) -> str:
+        parsed = urlsplit(value.strip())
+        raw_path = parsed.path
+        path = raw_path[1:] if raw_path.startswith("/") else ""
+        parts = path.split("/")
+        if len(parts) == 3 and parts[-1] == "":
+            parts = parts[:2]
+        owner_pattern = r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$"
+        repo_pattern = r"^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,98}[A-Za-z0-9])?$"
+        repo_name = parts[1].removesuffix(".git") if len(parts) == 2 else ""
+        if (
+            parsed.scheme != "https"
+            or parsed.hostname != "github.com"
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.port is not None
+            or parsed.query
+            or parsed.fragment
+            or raw_path.startswith("//")
+            or "%" in parsed.path
+            or len(parts) != 2
+            or not re.fullmatch(owner_pattern, parts[0])
+            or not re.fullmatch(repo_pattern, repo_name)
+            or ".." in repo_name
+        ):
+            raise ValueError("Use a GitHub repository URL like https://github.com/owner/repository")
+        return f"https://github.com/{parts[0]}/{repo_name}"
 
 
 class ApplicationRead(BaseModel):
@@ -30,6 +62,7 @@ class WorkflowStart(BaseModel):
 
 class StepRead(BaseModel):
     name: str
+    order_index: int
     status: str
     output: dict[str, Any] | None
     error: str | None
@@ -55,5 +88,16 @@ class WorkflowRead(BaseModel):
 
 
 class ApprovalDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     approved: bool
-    decided_by: str = Field(min_length=1, max_length=120)
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=120)
+    password: SecretStr = Field(min_length=1, max_length=1024)
+
+
+class TokenRead(BaseModel):
+    access_token: str
+    token_type: str = "bearer"

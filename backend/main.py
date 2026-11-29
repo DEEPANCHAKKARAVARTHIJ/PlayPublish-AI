@@ -1,26 +1,71 @@
 from contextlib import asynccontextmanager
+from pathlib import Path
 
+from alembic.config import Config
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy.orm import sessionmaker
 
+from alembic import command
+from backend.api.auth import router as auth_router
 from backend.api.routes import router
-from backend.database import models  # noqa: F401 — registers models before create_all
-from backend.database.db import Base, engine
+from backend.database import models  # noqa: F401
+from backend.database.db import make_engine
+from backend.security.auth import LocalAuth
 from backend.settings import settings
 
 
-@asynccontextmanager
-async def lifespan(_: FastAPI):
-    Base.metadata.create_all(bind=engine)
-    yield
+def create_app(
+    *,
+    database_url: str | None = None,
+    auth_username: str | None = None,
+    auth_password: str | None = None,
+    auth_secret: str | None = None,
+) -> FastAPI:
+    resolved_database_url = database_url or settings.database_url
+    resolved_username = auth_username or settings.auth_username
+    resolved_password = auth_password or (
+        settings.auth_password.get_secret_value() if settings.auth_password else None
+    )
+    resolved_secret = auth_secret or (
+        settings.auth_secret.get_secret_value() if settings.auth_secret else None
+    )
+    auth_values = (resolved_username, resolved_password, resolved_secret)
+    local_auth = LocalAuth(*auth_values) if all(auth_values) else None
+    database_engine = make_engine(resolved_database_url)
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        if application.state.auth is None:
+            raise RuntimeError(
+                "Configure APP_USERNAME, APP_PASSWORD, and APP_AUTH_SECRET before starting the API"
+            )
+        config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+        config.set_main_option(
+            "script_location", str(Path(__file__).resolve().parents[1] / "alembic")
+        )
+        config.set_main_option("sqlalchemy.url", resolved_database_url.replace("%", "%%"))
+        command.upgrade(config, "head")
+        yield
+        database_engine.dispose()
+
+    application = FastAPI(title="PlayPublish AI", version="0.1.1", lifespan=lifespan)
+    application.state.auth = local_auth
+    application.state.database_url = resolved_database_url
+    application.state.engine = database_engine
+    application.state.session_factory = sessionmaker(
+        bind=database_engine, autoflush=False, expire_on_commit=False
+    )
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.allowed_origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST"],
+        allow_headers=["Content-Type", "Authorization", "Idempotency-Key"],
+    )
+    application.include_router(auth_router, prefix="/api/v1")
+    application.include_router(router, prefix="/api/v1")
+    return application
 
 
-app = FastAPI(title="PlayPublish AI", version="0.1.0", lifespan=lifespan)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.allowed_origins,
-    allow_credentials=True,
-    allow_methods=["GET", "POST"],
-    allow_headers=["Content-Type", "Authorization", "Idempotency-Key"],
-)
-app.include_router(router, prefix="/api/v1")
+app = create_app()
