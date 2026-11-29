@@ -101,3 +101,10 @@ class LoginRequest(BaseModel):
 class TokenRead(BaseModel):
     access_token: str
     token_type: str = "bearer"
+
+
+class AnalysisStart(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    branch: str | None = Field(default=None, min_length=1, max_length=255)
+    commit_sha: str | None = Field(default=None, pattern=r"^[0-9a-fA-F]{40}$")

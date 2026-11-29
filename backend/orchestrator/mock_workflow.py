@@ -1,3 +1,5 @@
+import hashlib
+import json
 from datetime import UTC, datetime
 
 from sqlalchemy import select, update
@@ -22,6 +24,7 @@ def _event(db: Session, run: WorkflowRun, event_type: str, message: str) -> None
 def start_mock_workflow(
     db: Session, application: Application, idempotency_key: str, mode: str
 ) -> WorkflowRun:
+    fingerprint = hashlib.sha256(json.dumps({"mode": mode}, sort_keys=True).encode()).hexdigest()
     existing = db.scalar(
         select(WorkflowRun).where(
             WorkflowRun.application_id == application.id,
@@ -29,6 +32,8 @@ def start_mock_workflow(
         )
     )
     if existing:
+        if existing.request_fingerprint and existing.request_fingerprint != fingerprint:
+            raise ValueError("Idempotency key was already used with a different payload")
         return db.scalar(
             select(WorkflowRun)
             .where(WorkflowRun.id == existing.id)
@@ -41,6 +46,7 @@ def start_mock_workflow(
         mode=mode,
         status=WorkflowStatus.RUNNING,
         idempotency_key=idempotency_key,
+        request_fingerprint=fingerprint,
         attempt_count=1,
     )
     db.add(run)

@@ -54,6 +54,18 @@ def test_api_requires_login_and_login_issues_a_valid_bearer_token(client, header
     assert invalid_login.status_code == 401
 
 
+def test_login_rate_limit_applies_after_repeated_failures(client):
+    for _ in range(8):
+        response = client.post(
+            "/api/v1/auth/login", json={"username": "limited-user", "password": "wrong"}
+        )
+        assert response.status_code == 401
+    blocked = client.post(
+        "/api/v1/auth/login", json={"username": "limited-user", "password": "wrong"}
+    )
+    assert blocked.status_code == 429
+
+
 def test_mock_workflow_persists_ordered_steps_and_auth_derived_approval_identity(client, headers):
     app_record = create_app_record(client, headers)
     started = client.post(
@@ -111,6 +123,21 @@ def test_concurrent_duplicate_workflow_requests_resolve_to_one_run(client, heade
         )
     assert [response.status_code for response in responses] == [202, 202]
     assert responses[0].json()["id"] == responses[1].json()["id"]
+
+
+def test_idempotency_key_rejects_conflicting_payloads(client, headers):
+    app_record = create_app_record(client, headers)
+    url = f"/api/v1/applications/{app_record['id']}/workflows/mock-publish"
+    first = client.post(
+        url, headers=headers, json={"idempotency_key": "payload-key-0001", "mode": "manual"}
+    )
+    second = client.post(
+        url,
+        headers=headers,
+        json={"idempotency_key": "payload-key-0001", "mode": "autonomous_preparation"},
+    )
+    assert first.status_code == 202
+    assert second.status_code == 409
 
 
 def test_concurrent_approval_transition_is_atomic(client, headers):
@@ -253,6 +280,9 @@ def test_alembic_adopts_phase1_schema_without_dropping_existing_records(tmp_path
             ).scalar_one()
             == "legacy-key-01"
         )
+        assert connection.exec_driver_sql(
+            "SELECT request_fingerprint FROM workflow_runs WHERE id='run-old'"
+        ).scalar_one()
         migrated_steps = connection.exec_driver_sql(
             "SELECT name, order_index FROM workflow_steps WHERE workflow_id='run-old' ORDER BY order_index"
         ).all()

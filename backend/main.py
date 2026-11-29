@@ -21,6 +21,7 @@ def create_app(
     auth_username: str | None = None,
     auth_password: str | None = None,
     auth_secret: str | None = None,
+    start_analysis_worker: bool = True,
 ) -> FastAPI:
     resolved_database_url = database_url or settings.database_url
     resolved_username = auth_username or settings.auth_username
@@ -46,7 +47,15 @@ def create_app(
         )
         config.set_main_option("sqlalchemy.url", resolved_database_url.replace("%", "%%"))
         command.upgrade(config, "head")
+        from backend.workers.analysis import AnalysisWorker
+
+        if start_analysis_worker:
+            worker = AnalysisWorker(application.state.session_factory)
+            application.state.analysis_worker = worker
+            worker.start()
         yield
+        if getattr(application.state, "analysis_worker", None):
+            application.state.analysis_worker.stop()
         database_engine.dispose()
 
     application = FastAPI(title="PlayPublish AI", version="0.1.1", lifespan=lifespan)
