@@ -1,23 +1,31 @@
+from pathlib import Path
+
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import FileResponse
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
+from backend.analyzer.android import ANALYZER_VERSION
 from backend.api.auth import current_user
 from backend.api.schemas import (
     AnalysisStart,
     ApplicationCreate,
     ApplicationRead,
     ApprovalDecision,
+    BuildStart,
     WorkflowRead,
     WorkflowStart,
 )
+from backend.builds.environment import detect_environment
 from backend.database.db import get_db
 from backend.database.models import (
     AnalysisJob,
     AnalysisReport,
     Application,
     Approval,
+    BuildArtifact,
+    BuildJob,
     RepositoryConnection,
     WorkflowRun,
 )
@@ -85,6 +93,22 @@ def dashboard_metrics(
         or 0,
         "analysis_failed": db.scalar(
             select(func.count()).select_from(AnalysisJob).where(AnalysisJob.status == "failed")
+        )
+        or 0,
+        "build_queued": db.scalar(
+            select(func.count()).select_from(BuildJob).where(BuildJob.status == "queued")
+        )
+        or 0,
+        "build_running": db.scalar(
+            select(func.count()).select_from(BuildJob).where(BuildJob.status == "running")
+        )
+        or 0,
+        "build_completed": db.scalar(
+            select(func.count()).select_from(BuildJob).where(BuildJob.status == "completed")
+        )
+        or 0,
+        "build_failed": db.scalar(
+            select(func.count()).select_from(BuildJob).where(BuildJob.status == "failed")
         )
         or 0,
     }
@@ -209,11 +233,15 @@ def start_analysis(
     except GitHubError as exc:
         raise _github_error(exc) from exc
     prior = db.scalar(
-        select(AnalysisReport).where(
-            AnalysisReport.application_id == app.id, AnalysisReport.commit_sha == sha
+        select(AnalysisReport)
+        .where(
+            AnalysisReport.application_id == app.id,
+            AnalysisReport.commit_sha == sha,
+            AnalysisReport.analyzer_version == ANALYZER_VERSION,
         )
+        .order_by(AnalysisReport.created_at.desc())
     )
-    if prior:
+    if prior and not payload.force_reanalysis:
         job = db.get(AnalysisJob, prior.job_id)
         if job:
             return _job_json(job, prior)
@@ -234,7 +262,7 @@ def start_analysis(
         )
         or 0
     )
-    if attempts >= 3:
+    if attempts >= 3 and not payload.force_reanalysis:
         raise HTTPException(
             status_code=409, detail="Retry limit reached for this repository commit"
         )
@@ -246,6 +274,8 @@ def start_analysis(
         attempt_index=attempts + 1,
         status="queued",
         progress="Queued",
+        analyzer_version=ANALYZER_VERSION,
+        force_reanalysis=payload.force_reanalysis,
     )
     db.add(job)
     try:
@@ -336,9 +366,314 @@ def _job_json(job: AnalysisJob, report: AnalysisReport | None = None) -> dict:
         "status": job.status,
         "progress": job.progress,
         "attempt_count": job.attempt_count,
+        "analyzer_version": job.analyzer_version,
         "error": job.error,
         "report": report.summary if report else None,
     }
+
+
+@router.get("/build-environment")
+def build_environment(_: str = Depends(current_user)) -> dict:
+    return detect_environment()
+
+
+@router.post("/applications/{application_id}/builds", status_code=status.HTTP_202_ACCEPTED)
+def start_build(
+    application_id: str,
+    payload: BuildStart,
+    db: Session = Depends(get_db),
+    _: str = Depends(current_user),
+) -> dict:
+    app = _application(db, application_id)
+    connection = db.scalar(
+        select(RepositoryConnection).where(RepositoryConnection.application_id == app.id)
+    )
+    if connection is None:
+        raise HTTPException(status_code=409, detail="Validate the repository first")
+    if connection.repository_size_kb > settings.max_build_repository_mb * 1024:
+        raise HTTPException(status_code=413, detail="Repository exceeds the configured build limit")
+    normalized_variant = payload.variant[0].upper() + payload.variant[1:]
+    is_release = normalized_variant.endswith("Release")
+    if payload.artifact_type == "aab" and not is_release:
+        raise HTTPException(status_code=422, detail="Android App Bundles require a Release variant")
+    if payload.sign_release and not is_release:
+        raise HTTPException(status_code=422, detail="Only a Release variant can use the release signer")
+    if payload.sign_release and not settings.signing_is_configured:
+        raise HTTPException(
+            status_code=409,
+            detail="Release signing is not configured in backend secret settings",
+        )
+    branch = payload.branch or connection.default_branch
+    try:
+        github = configured_client()
+        if payload.commit_sha:
+            commits = github.commits(connection.owner, connection.repository, branch)
+            if not any(item["commit_sha"] == payload.commit_sha for item in commits):
+                raise HTTPException(
+                    status_code=422, detail="Selected commit is not in the selected branch's recent history"
+                )
+        sha = github.commit(connection.owner, connection.repository, payload.commit_sha or branch)
+    except GitHubError as exc:
+        raise _github_error(exc) from exc
+    latest_report = db.scalar(
+        select(AnalysisReport)
+        .where(
+            AnalysisReport.application_id == app.id,
+            AnalysisReport.commit_sha == sha,
+            AnalysisReport.analyzer_version == ANALYZER_VERSION,
+        )
+        .order_by(AnalysisReport.created_at.desc())
+    )
+    if latest_report is None:
+        raise HTTPException(
+            status_code=409,
+            detail="Analyze this exact commit before selecting an Android application module to build",
+        )
+    module = next(
+        (
+            item
+            for item in latest_report.summary.get("modules", [])
+            if item.get("path") == payload.module_path
+        ),
+        None,
+    )
+    if module is None or module.get("kind") != "application":
+        raise HTTPException(status_code=422, detail="Selected module is not a verified Android application module")
+    if module.get("variants") and normalized_variant not in module["variants"]:
+        raise HTTPException(status_code=422, detail="Selected build variant was not found in this application module")
+    active = db.scalar(
+        select(BuildJob).where(
+            BuildJob.application_id == app.id,
+            BuildJob.commit_sha == sha,
+            BuildJob.module_path == payload.module_path,
+            BuildJob.variant == normalized_variant,
+            BuildJob.build_type == payload.artifact_type,
+            BuildJob.status.in_(["queued", "running"]),
+        )
+    )
+    if active:
+        return _build_json(active, db)
+    attempts = (
+        db.scalar(
+            select(func.count())
+            .select_from(BuildJob)
+            .where(
+                BuildJob.application_id == app.id,
+                BuildJob.commit_sha == sha,
+                BuildJob.module_path == payload.module_path,
+                BuildJob.variant == normalized_variant,
+                BuildJob.build_type == payload.artifact_type,
+            )
+        )
+        or 0
+    )
+    if attempts >= 3:
+        raise HTTPException(status_code=409, detail="Build retry limit reached for this commit")
+    job = BuildJob(
+        application_id=app.id,
+        repository_connection_id=connection.id,
+        branch=branch,
+        commit_sha=sha,
+        module_path=payload.module_path,
+        variant=normalized_variant,
+        build_type=payload.artifact_type,
+        sign_release=payload.sign_release,
+        attempt_index=attempts + 1,
+    )
+    db.add(job)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        existing = db.scalar(
+            select(BuildJob).where(
+                BuildJob.application_id == app.id,
+                BuildJob.commit_sha == sha,
+                BuildJob.module_path == payload.module_path,
+                BuildJob.variant == normalized_variant,
+                BuildJob.build_type == payload.artifact_type,
+                BuildJob.status.in_(["queued", "running"]),
+            )
+        )
+        if existing:
+            return _build_json(existing, db)
+        raise HTTPException(status_code=409, detail="Build job could not be queued")
+    db.refresh(job)
+    return _build_json(job, db)
+
+
+@router.get("/applications/{application_id}/builds")
+def build_history(
+    application_id: str, db: Session = Depends(get_db), _: str = Depends(current_user)
+) -> list[dict]:
+    _application(db, application_id)
+    jobs = db.scalars(
+        select(BuildJob)
+        .where(BuildJob.application_id == application_id)
+        .order_by(BuildJob.created_at.desc())
+        .limit(50)
+    )
+    return [_build_json(job, db) for job in jobs]
+
+
+@router.get("/applications/{application_id}/builds/{job_id}")
+def build_status(
+    application_id: str,
+    job_id: str,
+    db: Session = Depends(get_db),
+    _: str = Depends(current_user),
+) -> dict:
+    job = db.scalar(
+        select(BuildJob).where(
+            BuildJob.application_id == application_id, BuildJob.id == job_id
+        )
+    )
+    if job is None:
+        raise HTTPException(status_code=404, detail="Build job not found")
+    return _build_json(job, db)
+
+
+@router.post("/applications/{application_id}/builds/{job_id}/cancel")
+def cancel_build(
+    application_id: str,
+    job_id: str,
+    db: Session = Depends(get_db),
+    _: str = Depends(current_user),
+) -> dict:
+    job = db.scalar(
+        select(BuildJob).where(
+            BuildJob.application_id == application_id, BuildJob.id == job_id
+        )
+    )
+    if job is None:
+        raise HTTPException(status_code=404, detail="Build job not found")
+    if job.status == "queued":
+        job.status, job.progress = "cancelled", "Cancelled before execution"
+    elif job.status == "running":
+        job.cancel_requested = True
+        job.progress = "Cancellation requested"
+    else:
+        raise HTTPException(status_code=409, detail="Only active build jobs can be cancelled")
+    db.commit()
+    db.refresh(job)
+    return _build_json(job, db)
+
+
+@router.post("/applications/{application_id}/builds/{job_id}/retry", status_code=status.HTTP_202_ACCEPTED)
+def retry_build(
+    application_id: str,
+    job_id: str,
+    db: Session = Depends(get_db),
+    _: str = Depends(current_user),
+) -> dict:
+    previous = db.scalar(
+        select(BuildJob).where(
+            BuildJob.application_id == application_id, BuildJob.id == job_id
+        )
+    )
+    if previous is None:
+        raise HTTPException(status_code=404, detail="Build job not found")
+    if previous.status not in ("failed", "cancelled"):
+        raise HTTPException(status_code=409, detail="Only failed or cancelled builds can be retried")
+    attempts = db.scalar(
+        select(func.count())
+        .select_from(BuildJob)
+        .where(
+            BuildJob.application_id == previous.application_id,
+            BuildJob.commit_sha == previous.commit_sha,
+            BuildJob.module_path == previous.module_path,
+            BuildJob.variant == previous.variant,
+            BuildJob.build_type == previous.build_type,
+        )
+    ) or 0
+    if attempts >= 3:
+        raise HTTPException(status_code=409, detail="Build retry limit reached for this commit")
+    retry = BuildJob(
+        application_id=previous.application_id,
+        repository_connection_id=previous.repository_connection_id,
+        branch=previous.branch,
+        commit_sha=previous.commit_sha,
+        module_path=previous.module_path,
+        variant=previous.variant,
+        build_type=previous.build_type,
+        sign_release=previous.sign_release,
+        attempt_index=attempts + 1,
+    )
+    db.add(retry)
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Build retry could not be queued") from exc
+    db.refresh(retry)
+    return _build_json(retry, db)
+
+
+def _build_json(job: BuildJob, db: Session) -> dict:
+    artifacts = db.scalars(select(BuildArtifact).where(BuildArtifact.job_id == job.id))
+    return {
+        "id": job.id,
+        "application_id": job.application_id,
+        "branch": job.branch,
+        "commit_sha": job.commit_sha,
+        "module_path": job.module_path,
+        "variant": job.variant,
+        "artifact_type": job.build_type,
+        "sign_release": job.sign_release,
+        "status": job.status,
+        "progress": job.progress,
+        "error_category": job.error_category,
+        "error": job.error,
+        "environment": job.environment,
+        "log": job.log,
+        "heartbeat_at": job.heartbeat_at,
+        "artifacts": [
+            {
+                "id": item.id,
+                "type": item.artifact_type,
+                "sha256": item.sha256,
+                "size_bytes": item.size_bytes,
+                "signed": item.signed,
+                "validation": item.validation,
+            }
+            for item in artifacts
+        ],
+    }
+
+
+@router.get("/applications/{application_id}/builds/{job_id}/artifacts/{artifact_id}")
+def download_build_artifact(
+    application_id: str,
+    job_id: str,
+    artifact_id: str,
+    db: Session = Depends(get_db),
+    _: str = Depends(current_user),
+) -> FileResponse:
+    job = db.scalar(
+        select(BuildJob).where(
+            BuildJob.application_id == application_id, BuildJob.id == job_id
+        )
+    )
+    artifact = db.scalar(
+        select(BuildArtifact).where(
+            BuildArtifact.job_id == job_id, BuildArtifact.id == artifact_id
+        )
+    )
+    if job is None or artifact is None:
+        raise HTTPException(status_code=404, detail="Build artifact not found")
+    base = Path(settings.build_artifact_dir).expanduser().resolve()
+    artifact_path = (base / artifact.relative_path).resolve()
+    try:
+        artifact_path.relative_to(base)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Build artifact not found") from exc
+    if not artifact_path.is_file() or artifact_path.is_symlink():
+        raise HTTPException(status_code=404, detail="Build artifact is unavailable")
+    return FileResponse(
+        artifact_path,
+        media_type="application/octet-stream",
+        filename=artifact_path.name,
+    )
 
 
 @router.get("/applications/{application_id}/analysis")
@@ -372,6 +707,32 @@ def analysis_report(
         raise HTTPException(status_code=404, detail="Analysis job not found")
     report = db.scalar(select(AnalysisReport).where(AnalysisReport.job_id == job.id))
     return _job_json(job, report)
+
+
+@router.post("/applications/{application_id}/analysis/{job_id}/cancel")
+def cancel_analysis(
+    application_id: str,
+    job_id: str,
+    db: Session = Depends(get_db),
+    _: str = Depends(current_user),
+) -> dict:
+    job = db.scalar(
+        select(AnalysisJob).where(
+            AnalysisJob.application_id == application_id, AnalysisJob.id == job_id
+        )
+    )
+    if job is None:
+        raise HTTPException(status_code=404, detail="Analysis job not found")
+    if job.status == "queued":
+        job.status, job.progress = "cancelled", "Cancelled before execution"
+    elif job.status == "running":
+        job.cancel_requested = True
+        job.progress = "Cancellation requested"
+    else:
+        raise HTTPException(status_code=409, detail="Only active analysis jobs can be cancelled")
+    db.commit()
+    db.refresh(job)
+    return _job_json(job)
 
 
 @router.post(

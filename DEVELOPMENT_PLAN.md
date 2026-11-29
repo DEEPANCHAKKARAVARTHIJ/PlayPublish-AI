@@ -24,8 +24,8 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 | --- | --- | --- |
 | 1 | Architecture, backend foundation, persistence, dashboard shell, local development, workflow model, CI, mock publishing path | Available on `main` |
 | 1.1 | Test isolation, migrations, authentication, atomic workflow transitions, local-only defaults, URL/security hardening, CI validation | Merged to `main` at `c0b8a2e` (PR #1) |
-| 2 | GitHub integration and evidence-backed Android project analysis | In progress on `phase-2-github-android-analyzer`; not merged |
-| 3 | Isolated Android builds, signing boundary, AAB validation | Planned |
+| 2 | GitHub integration and evidence-backed Android project analysis | Merged to `main` at `726bd5e` (PR #2) |
+| 3 | Isolated Android builds, signing boundary, AAB validation | In progress on `phase-3-android-build-engine` |
 | 4 | Accurate store listing and ASO drafts | Planned |
 | 5 | Emulator capture and real gameplay assets | Planned |
 | 6 | Evidence-backed compliance preparation | Planned |
@@ -68,6 +68,19 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 - [x] Add fixed-host GitHub REST access, bounded source acquisition, safe temporary workspaces, and static-only inspection.
 - [x] Add evidence-backed Android analysis for Gradle Groovy/Kotlin DSL, manifests, resources, version catalogs, and multi-module projects.
 - [x] Add authenticated repository, branch/commit, analysis progress/report/history endpoints and dashboard workspace.
-- [ ] Verify live private application access using `GITHUB_TOKEN`; no local token is configured.
-- [ ] Run PostgreSQL integration and Docker Compose smoke checks in GitHub Actions; Docker is unavailable locally.
-- [ ] Complete Phase 2 pull request review; do not merge without approval.
+- [ ] Verify live private application access using `GITHUB_TOKEN`; no local token is configured on this machine.
+- [x] PostgreSQL integration and Docker Compose smoke checks passed in GitHub Actions.
+- [x] Phase 2 was merged in PR #2 at `726bd5e`.
+
+## Phase 3 acceptance tracking
+
+- [x] Create the feature branch from merged Phase 2 at `726bd5e`.
+- [x] Add module-aware Android application/library/root classification, flavor-aware evidence, comment-aware evidence, centralized secret detection/redaction, and analyzer-version cache bypass.
+- [x] Add GitHub GET caching and bounded rate-limit retries; add analysis worker leases, heartbeat, cancellation, and deadlines.
+- [x] Detect host Android build tools, versions, compatibility, resources, and configured Docker worker image without installing software or accepting SDK licenses.
+- [x] Add exact-commit source acquisition and a resource-limited Docker build worker with bounded workspaces, scoped persistent Gradle cache, cancellation/deadlines, log redaction, artifact hashes, and build error categories.
+- [x] Add APK/AAB generation endpoints, explicit release signing request, host-side signing tools, bounded structural artifact validation, optional worker-side bundletool validation, artifact download, and build history.
+- [x] Run the backend suite, Ruff, Python compilation, and frontend production build locally.
+- [x] Phase 3 PR CI passed backend tests, Ruff, Docker image builds, PostgreSQL integration, frontend build, and Compose smoke checks.
+- [ ] Verify private repository acquisition with a read-only `GITHUB_TOKEN`; this machine has no configured token.
+- [ ] Run an Android build against a configured Docker image; Docker and a worker image are unavailable on this machine.

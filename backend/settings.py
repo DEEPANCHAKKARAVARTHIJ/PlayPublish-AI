@@ -14,12 +14,43 @@ class Settings(BaseSettings):
     max_repository_size_mb: int = Field(default=250, gt=0, le=2048)
     max_analysis_files: int = Field(default=2500, gt=0, le=10000)
     max_analysis_bytes: int = Field(default=20971520, gt=0, le=104857600)
+    analysis_timeout_seconds: int = Field(default=600, gt=30, le=3600, validation_alias="ANALYSIS_TIMEOUT_SECONDS")
+    build_worker_image: str | None = Field(
+        default=None,
+        pattern=r"^(?:[A-Za-z0-9][A-Za-z0-9._:/@-]{0,255})?$",
+        validation_alias="BUILD_WORKER_IMAGE",
+    )
+    build_worker_network: str = Field(
+        default="none", pattern=r"^(none|bridge)$", validation_alias="BUILD_WORKER_NETWORK"
+    )
+    build_worker_memory_mb: int = Field(default=4096, gt=512, le=32768, validation_alias="BUILD_WORKER_MEMORY_MB")
+    build_worker_cpus: float = Field(default=2.0, gt=0, le=32, validation_alias="BUILD_WORKER_CPUS")
+    build_timeout_seconds: int = Field(default=1800, gt=30, le=14400, validation_alias="BUILD_TIMEOUT_SECONDS")
+    max_build_repository_mb: int = Field(default=500, gt=0, le=4096, validation_alias="MAX_BUILD_REPOSITORY_MB")
+    max_build_artifact_mb: int = Field(default=1024, gt=0, le=4096, validation_alias="MAX_BUILD_ARTIFACT_MB")
+    max_build_cache_mb: int = Field(default=2048, gt=128, le=16384, validation_alias="MAX_BUILD_CACHE_MB")
+    build_artifact_dir: str = Field(default="artifacts/builds", validation_alias="BUILD_ARTIFACT_DIR")
+    signing_keystore_path: str | None = Field(default=None, validation_alias="PLAYPUBLISH_SIGNING_KEYSTORE")
+    signing_key_alias: str | None = Field(default=None, validation_alias="PLAYPUBLISH_SIGNING_KEY_ALIAS")
+    signing_store_password: SecretStr | None = Field(default=None, validation_alias="PLAYPUBLISH_SIGNING_STORE_PASSWORD")
+    signing_key_password: SecretStr | None = Field(default=None, validation_alias="PLAYPUBLISH_SIGNING_KEY_PASSWORD")
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     @property
     def allowed_origins(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    @property
+    def signing_is_configured(self) -> bool:
+        return all(
+            (
+                bool(self.signing_keystore_path and self.signing_keystore_path.strip()),
+                bool(self.signing_key_alias and self.signing_key_alias.strip()),
+                bool(self.signing_store_password and self.signing_store_password.get_secret_value()),
+                bool(self.signing_key_password and self.signing_key_password.get_secret_value()),
+            )
+        )
 
 
 settings = Settings()

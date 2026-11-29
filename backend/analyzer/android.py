@@ -6,11 +6,14 @@ import re
 import tempfile
 import tomllib
 import xml.etree.ElementTree as ET
+from itertools import product
 from pathlib import Path, PurePosixPath
 
 from backend.integrations.github import GitHubClient, GitHubError
+from backend.security.secrets import redact_secrets, strip_comments
 from backend.settings import settings
 
+ANALYZER_VERSION = "2.1.0"
 RELEVANT = (".gradle", ".gradle.kts", ".toml", ".xml", ".kt", ".java")
 SDK_KEYS = {
     "application_id": r"applicationId(?:\s*=)?\s*[\"']([^\"']+)",
@@ -107,13 +110,25 @@ def acquire_static_files(client: GitHubClient, owner: str, repo: str, sha: str) 
 
 
 def analyze_android(files: dict[str, str]) -> dict:
-    manifests = {path: text for path, text in files.items() if path.endswith("AndroidManifest.xml")}
-    gradle = {
-        path: text
+    source_files = {
+        path: strip_comments(
+            text,
+            xml=path.endswith(".xml"),
+            toml=path.endswith(".toml"),
+        )
         for path, text in files.items()
+    }
+    manifests = {
+        path: text for path, text in source_files.items() if path.endswith("AndroidManifest.xml")
+    }
+    gradle = {
+        path: strip_comments(text)
+        for path, text in source_files.items()
         if path.endswith(("build.gradle", "build.gradle.kts"))
     }
-    catalog = {path: text for path, text in files.items() if path.endswith("libs.versions.toml")}
+    catalog = {
+        path: text for path, text in source_files.items() if path.endswith("libs.versions.toml")
+    }
     if not manifests and not gradle and not catalog:
         return {
             "project_type": "non_android_or_unresolved",
@@ -136,6 +151,10 @@ def analyze_android(files: dict[str, str]) -> dict:
 
     findings: list[dict] = []
     summary: dict[str, dict] = {}
+    modules, application_gradle = _classify_modules(gradle, catalog)
+    verified_application_files = {
+        module["source_file"] for module in modules if module["kind"] == "application"
+    }
 
     def add(
         category: str,
@@ -318,10 +337,24 @@ def analyze_android(files: dict[str, str]) -> dict:
                     "verified",
                 )
         for number, line in enumerate(text.splitlines(), 1):
-            for key, pattern in SDK_KEYS.items():
-                match = re.search(pattern, line)
-                if match:
-                    take(key, match.group(1), path, number, line.strip())
+            if path not in application_gradle:
+                for key in ("kotlin_version",):
+                    pattern = SDK_KEYS.get(key)
+                    match = re.search(pattern, line) if pattern else None
+                    if match:
+                        take(key, match.group(1), path, number, line.strip())
+            else:
+                for key, pattern in SDK_KEYS.items():
+                    match = re.search(pattern, line)
+                    if match:
+                        take(
+                            key,
+                            match.group(1),
+                            path,
+                            number,
+                            line.strip(),
+                            status="verified" if path in verified_application_files else "inferred",
+                        )
             match = re.search(
                 r"(?:implementation|api|runtimeOnly|kapt|ksp)\s*\(?\s*[\"']([^\"']+)[\"']", line
             )
@@ -356,7 +389,7 @@ def analyze_android(files: dict[str, str]) -> dict:
                 "confidence": "low",
                 "verification_status": "unknown",
             }
-    for path, text in files.items():
+    for path, text in source_files.items():
         if not path.endswith((".kt", ".java")):
             continue
         for number, line in enumerate(text.splitlines(), 1):
@@ -433,7 +466,7 @@ def analyze_android(files: dict[str, str]) -> dict:
             }
     signing_matches = [
         (path, number)
-        for path, text in gradle.items()
+        for path, text in application_gradle.items()
         for number, line in enumerate(text.splitlines(), 1)
         if re.search(r"\bsigningConfig(?:s)?\b", line)
     ]
@@ -461,6 +494,19 @@ def analyze_android(files: dict[str, str]) -> dict:
             "Confirm release signing configuration in the local build environment.",
         )
     for path, text in gradle.items():
+        for number, line in enumerate(text.splitlines(), 1):
+            safe_line = _redact_evidence(line.strip())
+            if safe_line != line.strip():
+                add(
+                    "secret_detection",
+                    "Potential credential detected and redacted",
+                    path,
+                    number,
+                    safe_line,
+                    "medium",
+                    "inferred",
+                    "Remove the credential from source history and rotate it if it was real.",
+                )
         for number, line in enumerate(text.splitlines(), 1):
             if re.search(r"(?i)(?:password|secret|token|api[_-]?key)\s*[=:]", line):
                 add(
@@ -501,16 +547,18 @@ def analyze_android(files: dict[str, str]) -> dict:
     )
     variants = [
         line.strip()
-        for p, t in gradle.items()
+        for p, t in application_gradle.items()
         for line in t.splitlines()
         if re.search(r"productFlavors|flavorDimensions|create\([\"']\w+[\"']\)", line)
     ]
     return {
         "project_type": "android",
+        "analyzer_version": ANALYZER_VERSION,
         "summary": summary,
         "jetpack_compose": compose,
         "build_variants_evidence": variants[:100],
-        "module_count": sum(p.endswith(("build.gradle", "build.gradle.kts")) for p in gradle),
+        "modules": modules,
+        "module_count": len(modules),
         "findings": findings,
         "dependencies": dependencies,
         "permissions": permissions,
@@ -558,12 +606,183 @@ def _dependency(coordinate: str, path: str, evidence: str, line: int) -> dict:
 
 
 def _redact_evidence(value: str) -> str:
-    value = re.sub(
-        r"(?i)(authorization|api[_-]?key|token|secret|password|passwd|signingconfig|storepassword)\s*[:=]\s*[^\s,;]+",
-        r"\1=[redacted]",
-        value,
+    return redact_secrets(value, limit=500)
+
+
+def _named_block(text: str, name: str) -> str:
+    match = re.search(
+        rf"(?:\b{re.escape(name)}\b|create\s*\(\s*[\"']{re.escape(name)}[\"']\s*\))\s*\{{",
+        text,
     )
-    value = re.sub(r"(?i)bearer\s+[A-Za-z0-9._~+/-]+=*", "Bearer [redacted]", value)
-    value = re.sub(r"(https?://[^\s?]+)\?[^\s]+", r"\1?[redacted]", value)
-    value = re.sub(r"(?i)(https?://)[^/@\s]+:[^/@\s]+@", r"\1[redacted]@", value)
-    return value[:500]
+    if not match:
+        return ""
+    start = text.find("{", match.start())
+    depth = 1
+    quote: str | None = None
+    escaped = False
+    for index in range(start + 1, len(text)):
+        char = text[index]
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = None
+            continue
+        if char in ("'", '"', "`"):
+            quote = char
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start + 1 : index]
+    return ""
+
+
+def _classify_modules(gradle: dict[str, str], catalogs: dict[str, str]) -> tuple[list[dict], dict]:
+    aliases: dict[str, str] = {}
+    for text in catalogs.values():
+        try:
+            aliases.update(
+                {
+                    key: str(value["id"])
+                    for key, value in tomllib.loads(text).get("plugins", {}).items()
+                    if isinstance(value, dict) and value.get("id")
+                }
+            )
+        except (tomllib.TOMLDecodeError, AttributeError):
+            continue
+
+    modules: list[dict] = []
+    application_gradle: dict[str, str] = {}
+    for source, text in gradle.items():
+        module = source.rsplit("/", 1)[0] if "/" in source else ""
+        module_path = ":" + module.replace("/", ":") if module else ":"
+        plugin_ids: list[str] = []
+        for match in re.finditer(
+            r"\bid\s*\(?\s*['\"](com\.android\.(?:application|library|dynamic-feature))['\"]",
+            text,
+        ):
+            if not re.search(r"\bapply\s+false\b", text[match.start() : text.find("\n", match.start()) if "\n" in text[match.start() :] else len(text)]):
+                plugin_ids.append(match.group(1))
+        for match in re.finditer(
+            r"\balias\s*\(\s*libs\.plugins\.([A-Za-z0-9_.]+)\s*\)", text
+        ):
+            alias_accessor = match.group(1)
+            alias_key = alias_accessor.replace(".", "-")
+            plugin_id = aliases.get(alias_key)
+            line_end = text.find("\n", match.start())
+            suffix = text[match.end() : line_end if line_end >= 0 else len(text)]
+            if plugin_id and not re.search(r"\bapply\s+false\b", suffix):
+                plugin_ids.append(plugin_id)
+        for match in re.finditer(
+            r"\bapply\s*\(?\s*plugin\s*[:=]\s*['\"](com\.android\.(?:application|library|dynamic-feature))['\"]",
+            text,
+        ):
+            plugin_ids.append(match.group(1))
+        if "com.android.application" in plugin_ids:
+            kind = "application"
+            application_gradle[source] = text
+        elif "com.android.library" in plugin_ids:
+            kind = "library"
+        elif "com.android.dynamic-feature" in plugin_ids:
+            kind = "dynamic_feature"
+        elif re.search(r"\bapplicationId(?:\s*=)?\s*[\"']", text):
+            # applicationId is app-only DSL evidence, but the plugin declaration is absent.
+            # Keep analysis possible while withholding build eligibility until verified.
+            kind = "application_inferred"
+            application_gradle[source] = text
+        elif re.search(r"com\.android\.(?:application|library|dynamic-feature)", text):
+            kind = "root_or_plugin_declaration"
+        else:
+            kind = "unclassified"
+        flavor_text = _named_block(text, "productFlavors")
+        flavors = sorted(
+            set(
+                re.findall(
+                    r"(?:create\s*\(\s*|create\s+)[\"']([A-Za-z][A-Za-z0-9_-]*)[\"']",
+                    flavor_text,
+                )
+            )
+            | set(
+                re.findall(
+                    r"^\s*([A-Za-z][A-Za-z0-9_-]*)\s*\{",
+                    flavor_text,
+                    re.MULTILINE,
+                )
+            )
+        )
+        flavor_dimensions = sorted(
+            {
+                value
+                for line in text.splitlines()
+                if re.search(r"\bflavorDimensions\b", line)
+                for value in re.findall(r"[\"']([^\"']+)[\"']", line)
+            }
+        )
+        flavor_dimension_map: dict[str, str] = {}
+        for flavor in flavors:
+            flavor_body = _named_block(flavor_text, flavor)
+            dimension = re.search(r"\bdimension\s*(?:=\s*)?[\"']([^\"']+)[\"']", flavor_body)
+            if dimension:
+                flavor_dimension_map[flavor] = dimension.group(1)
+        build_types_text = _named_block(text, "buildTypes")
+        build_types = sorted(
+            set(
+                re.findall(
+                    r"(?:getByName|named|create)\s*\(\s*[\"']([A-Za-z][A-Za-z0-9_-]*)[\"']",
+                    build_types_text,
+                )
+            )
+            | set(
+                re.findall(
+                    r"^\s*([A-Za-z][A-Za-z0-9_-]*)\s*\{",
+                    build_types_text,
+                    re.MULTILINE,
+                )
+            )
+        )
+        if flavors:
+            dimensions = flavor_dimensions or sorted(set(flavor_dimension_map.values()))
+            if len(dimensions) <= 1:
+                flavor_combinations = [(flavor,) for flavor in flavors]
+            elif all(flavor in flavor_dimension_map for flavor in flavors):
+                by_dimension = [
+                    [flavor for flavor in flavors if flavor_dimension_map[flavor] == dimension]
+                    for dimension in dimensions
+                ]
+                flavor_combinations = list(product(*by_dimension)) if all(by_dimension) else []
+            else:
+                # Don't invent cross-dimension variants when the DSL doesn't expose the mapping.
+                flavor_combinations = []
+            variants = [
+                "".join(
+                    flavor[:1].lower() + flavor[1:]
+                    if index == 0
+                    else flavor[:1].upper() + flavor[1:]
+                    for index, flavor in enumerate(combination)
+                )
+                + build_type[:1].upper()
+                + build_type[1:]
+                for combination in flavor_combinations
+                for build_type in build_types
+            ]
+        else:
+            variants = []
+        if not variants and not flavors and build_types:
+            variants = build_types
+        modules.append(
+            {
+                "path": module_path,
+                "kind": kind,
+                "source_file": source,
+                "product_flavors": flavors,
+                "flavor_dimensions": flavor_dimensions,
+                "flavor_dimension_map": flavor_dimension_map,
+                "build_types": build_types,
+                "variants": variants,
+            }
+        )
+    return modules, application_gradle

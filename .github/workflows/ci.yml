@@ -1,7 +1,7 @@
 name: CI
 on:
   push:
-    branches: [main, phase-1.1-foundation-hardening, phase-2-github-android-analyzer]
+    branches: [main, phase-1.1-foundation-hardening, phase-2-github-android-analyzer, phase-3-android-build-engine]
   pull_request:
     branches: [main]
 jobs:

@@ -32,6 +32,10 @@ secrets/
 credentials/
 private/
 artifacts/
+**/.gradle/
+**/build/
+*.apk
+*.aab
 reports/private/
 node_modules/
 frontend/dist/

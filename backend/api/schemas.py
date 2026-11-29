@@ -108,3 +108,15 @@ class AnalysisStart(BaseModel):
 
     branch: str | None = Field(default=None, min_length=1, max_length=255)
     commit_sha: str | None = Field(default=None, pattern=r"^[0-9a-fA-F]{40}$")
+    force_reanalysis: bool = False
+
+
+class BuildStart(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    branch: str | None = Field(default=None, min_length=1, max_length=255)
+    commit_sha: str | None = Field(default=None, pattern=r"^[0-9a-fA-F]{40}$")
+    module_path: str = Field(default=":", pattern=r"^:(?:[A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)*)?$")
+    variant: str = Field(default="debug", pattern=r"^[A-Za-z][A-Za-z0-9]*$")
+    artifact_type: str = Field(default="apk", pattern=r"^(apk|aab)$")
+    sign_release: bool = False

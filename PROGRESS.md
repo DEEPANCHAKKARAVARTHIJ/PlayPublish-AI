@@ -10,7 +10,9 @@ Phase 1.1 was reviewed and merged into `main` at `c0b8a2e` (PR #1). It added iso
 
 ## Phase 2 — GitHub Integration and Android Project Analyzer
 
-### Implementation on `phase-2-github-android-analyzer` (not merged)
+Phase 2 was reviewed and merged into `main` at `726bd5e` (PR #2). Its feature-branch CI passed backend and PostgreSQL tests, Ruff, frontend production build, Docker image builds, and Docker Compose smoke checks.
+
+### Delivered capabilities
 
 - Added backend-only GitHub REST authentication using `GITHUB_TOKEN`, fixed API host, redirects disabled, bounded request timeouts/retries, repository size and text limits, symlink/path traversal rejection, and automatically cleaned temporary workspaces.
 - Added authenticated repository validation, metadata, branch and recent commit selection, analysis queue/status/report/history/retry endpoints, and exact commit SHA binding.
@@ -32,7 +34,19 @@ The connected GitHub account can access the private Android game `Animal-Sound-S
 - GitHub Actions on the feature branch passed the PostgreSQL integration test, backend tests, Ruff, both Docker image builds, frontend production build, and Docker Compose health/login smoke test.
 - Docker is not installed locally, so Docker image and Compose validation was performed in GitHub Actions.
 - Neither a local `.env` nor a process `GITHUB_TOKEN` is configured. The application therefore cannot authenticate to private repositories in this local runtime. The connected GitHub tool can inspect the user's private source, but its token is not exposed to application code.
-- Phase 2 is proposed for review in [PR #2](https://github.com/DEEPANCHAKKARAVARTHIJ/PlayPublish-AI/pull/2). It remains open and unmerged.
+- Phase 2 merge: [PR #2](https://github.com/DEEPANCHAKKARAVARTHIJ/PlayPublish-AI/pull/2).
+
+## Phase 3 — Android Build Automation, Signing and AAB Validation
+
+Implementation is in progress on `phase-3-android-build-engine`.
+
+- Added read-only host and configured-worker environment detection, compatibility diagnostics, secure exact-SHA source checkout, isolated build job/artifact persistence, cancellation/retry endpoints, job leases and heartbeat tracking.
+- Added a Docker build boundary with no host directory mounts, no Docker socket in the worker, a read-only root filesystem, resource limits, isolated Gradle cache, and no forwarded application credentials. The default worker network is disabled; bridge networking must be explicitly enabled by an administrator.
+- Added optional trusted-host release signing, APK/AAB structural checks, and in-worker `bundletool validate` when bundletool is available. AAB results disclose when bundletool validation was unavailable.
+- Improved module/flavor analyzer evidence handling, comment filtering, analyzer-version cache keys, and build-target validation against analyzed application modules.
+- No local GitHub token, Docker daemon, Android SDK, or Gradle installation is available in this environment. Private repository API validation and a real Android build have not been verified here. No software or SDK licenses were installed/accepted.
+- Phase 3 local validation: backend suite `30 passed, 1 skipped`; Ruff passed; Python compilation passed; frontend production build passed. The test warning is the existing Starlette/httpx deprecation notice.
+- The initial PR CI attempts exposed analyzer redaction, legacy worker recovery, and empty Compose worker-image validation regressions; all were fixed. The latest PR CI run passed backend tests, Ruff, both Docker image builds, frontend production build, PostgreSQL integration, and Docker Compose startup/API smoke checks. Docker is not installed on this machine, so those Docker checks ran in GitHub Actions.
 
 ### Security boundaries
 

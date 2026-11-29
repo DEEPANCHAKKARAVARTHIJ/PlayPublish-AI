@@ -161,18 +161,95 @@ class AnalysisJob(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, onupdate=utc_now
     )
+    analyzer_version: Mapped[str] = mapped_column(String(32), nullable=False, default="2.1.0")
+    force_reanalysis: Mapped[bool] = mapped_column(default=False, nullable=False)
+    worker_id: Mapped[str | None] = mapped_column(String(36))
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    deadline_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    cancel_requested: Mapped[bool] = mapped_column(default=False, nullable=False)
 
 
 class AnalysisReport(Base):
     __tablename__ = "analysis_reports"
     __table_args__ = (
-        UniqueConstraint("application_id", "commit_sha", name="uq_analysis_app_commit"),
+        Index("ix_analysis_report_cache", "application_id", "commit_sha", "analyzer_version"),
     )
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
     job_id: Mapped[str] = mapped_column(ForeignKey("analysis_jobs.id"), unique=True, nullable=False)
     application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
     commit_sha: Mapped[str] = mapped_column(String(40), nullable=False)
     summary: Mapped[dict] = mapped_column(JSON, nullable=False)
+    analyzer_version: Mapped[str] = mapped_column(String(32), nullable=False, default="2.1.0")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class BuildJob(Base):
+    __tablename__ = "build_jobs"
+    __table_args__ = (
+        UniqueConstraint(
+            "application_id",
+            "commit_sha",
+            "module_path",
+            "variant",
+            "build_type",
+            "attempt_index",
+            name="uq_build_attempt",
+        ),
+        Index(
+            "uq_build_active_commit",
+            "application_id",
+            "commit_sha",
+            "module_path",
+            "variant",
+            "build_type",
+            unique=True,
+            sqlite_where=text("status IN ('queued', 'running')"),
+            postgresql_where=text("status IN ('queued', 'running')"),
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
+    repository_connection_id: Mapped[str] = mapped_column(
+        ForeignKey("repository_connections.id"), nullable=False
+    )
+    branch: Mapped[str] = mapped_column(String(255), nullable=False)
+    commit_sha: Mapped[str] = mapped_column(String(40), nullable=False)
+    module_path: Mapped[str] = mapped_column(String(512), nullable=False, default=":")
+    variant: Mapped[str] = mapped_column(String(128), nullable=False)
+    build_type: Mapped[str] = mapped_column(String(24), nullable=False)
+    sign_release: Mapped[bool] = mapped_column(default=False, nullable=False)
+    attempt_index: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="queued")
+    progress: Mapped[str] = mapped_column(String(255), nullable=False, default="Queued")
+    error_category: Mapped[str | None] = mapped_column(String(64))
+    error: Mapped[str | None] = mapped_column(Text)
+    environment: Mapped[dict | None] = mapped_column(JSON)
+    log: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    worker_id: Mapped[str | None] = mapped_column(String(36))
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    deadline_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    cancel_requested: Mapped[bool] = mapped_column(default=False, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
+
+
+class BuildArtifact(Base):
+    __tablename__ = "build_artifacts"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    job_id: Mapped[str] = mapped_column(ForeignKey("build_jobs.id"), nullable=False)
+    artifact_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    relative_path: Mapped[str] = mapped_column(String(1024), nullable=False)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    signed: Mapped[bool] = mapped_column(default=False, nullable=False)
+    validation: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 

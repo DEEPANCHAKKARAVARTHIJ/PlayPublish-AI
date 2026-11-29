@@ -1,6 +1,6 @@
 # PlayPublish AI
 
-Local-first workspace for preparing Android game releases for Google Play. Phase 1.1 was merged to `main` at `c0b8a2e` (PR #1). Phase 2 adds GitHub repository inspection and evidence-backed Android analysis on `phase-2-github-android-analyzer`; it does not execute Gradle scripts, build/sign Android artifacts, contact Google Play, or publish releases.
+Local-first workspace for preparing Android game releases for Google Play. Phase 1.1 and Phase 2 are merged to `main` (Phase 2 commit `726bd5e`, PR #2). Phase 3 is under development on `phase-3-android-build-engine`; it adds an isolated Android build worker and artifact validation. Builds execute untrusted Gradle scripts only inside the configured, resource-limited Docker worker. The application does not install system software, accept SDK licenses, or publish to Google Play.
 
 ## Requirements
 
@@ -36,6 +36,12 @@ Open `http://127.0.0.1:5173`. API docs are at `http://127.0.0.1:8000/docs`; `/ap
 SQLite at `playpublish.db` is the default. For PostgreSQL, set `DATABASE_URL`, for example `postgresql+psycopg://user:password@localhost:5432/playpublish`. Alembic upgrades run at startup and preserve existing application data. Downgrading the initial/analysis schemas is disabled to prevent destructive data loss.
 
 The API starts a database-backed analysis worker. Queued jobs and reports persist across restarts; a job left in `running` state is requeued during startup. Each repository commit has a bounded three-job retry limit.
+
+Phase 3 also adds a database-backed Android build queue. Configure `BUILD_WORKER_IMAGE` with a trusted, already available Android build image before enqueueing builds. The application never pulls the image. The worker starts with networking disabled, a read-only container root, CPU/memory/process limits, no host mounts or Docker socket inside the container, and a private Gradle cache volume. Gradle receives no GitHub or signing credentials. Dependency downloads therefore require a prewarmed cache unless an administrator explicitly enables `BUILD_WORKER_NETWORK=bridge`. Bridge mode lets untrusted Gradle scripts make outbound requests; only enable it on a host with suitable network egress restrictions.
+
+Build signing is optional and disabled unless the `PLAYPUBLISH_SIGNING_*` settings are configured. Signing runs in trusted backend code after Gradle exits; the keystore is never mounted into the Gradle container. AAB output gets structural ZIP checks, and bundletool validation runs when the configured worker image provides `bundletool`. Without it, the artifact is explicitly marked as having a validation limitation. Keep signing settings out of source control and do not reuse publishing credentials as local signing configuration.
+
+The Docker Compose API image intentionally has no Docker CLI/socket mount, so it can report the build environment but cannot launch build containers. To use builds, run the backend on a trusted host that has Docker installed and can access the pre-provisioned worker image. This keeps the Docker control socket away from the application and repository build process.
 
 ## Docker Compose
 
@@ -80,4 +86,4 @@ CI additionally runs a PostgreSQL 16 migration/API integration test, Docker imag
 - Local API and Vite defaults bind to loopback. Compose host ports also bind to loopback.
 - The existing mock publishing workflow does not upload or publish anything. Production submission and legal/uncertain declarations require human review.
 
-See [DEVELOPMENT_PLAN.md](DEVELOPMENT_PLAN.md) for phase scope and [PROGRESS.md](PROGRESS.md) for merged foundation status, Phase 2 details, and validation limits.
+See [DEVELOPMENT_PLAN.md](DEVELOPMENT_PLAN.md) for phase scope and [PROGRESS.md](PROGRESS.md) for merged foundation status, Phase 2 details, and current Phase 3 validation limits.
