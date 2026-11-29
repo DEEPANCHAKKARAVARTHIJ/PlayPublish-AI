@@ -28,8 +28,9 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 | 3 | Isolated Android builds, signing boundary, AAB validation | Merged to `main` at `61fa849` (PR #3); real build acceptance remains unverified |
 | 3.1 | Build validation, immutable artifact storage, signing profiles and worker hardening | Merged to `main` at `290d436` (PR #4); live Android build acceptance is still unverified |
 | 3.1 follow-up | Fix Android integration defects and make real acceptance manually runnable | Merged to `main` at `6f1a15e` (PR #5); live acceptance remains unverified |
-| 4 | Evidence-backed AI store listing and ASO drafts | In progress on `phase-4-ai-store-listing-generator` |
-| 5 | Emulator capture and real gameplay assets | Planned |
+| 4 | Evidence-backed AI store listing and ASO drafts | Merged to `main` through PR #6 at `0749d29`; stabilization in progress on `phase-4-stabilization` |
+| 4 stabilization | CI and Phase 4 correctness/security fixes | In progress; Phase 5 remains paused until CI passes and the stabilization PR is reviewed |
+| 5 | Emulator capture and real gameplay assets | Planned after Phase 4 stabilization is reviewed and merged |
 | 6 | Evidence-backed compliance preparation | Planned |
 | 7 | Play Developer API integration | Planned |
 | 8 | Play Console browser assistance for unsupported flows | Planned |
@@ -111,14 +112,23 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 - [ ] Run the live Android integration job using approved fixture/image variables; none are configured in the current environment.
 - [x] Targeted integration-fixes [PR #5](https://github.com/DEEPANCHAKKARAVARTHIJ/PlayPublish-AI/pull/5) merged into `main` at `6f1a15e`.
 
-## Phase 4 acceptance tracking
+## Phase 4 stabilization tracking
 
 - [x] Add structured OpenAI output, explicit mock mode, configurable usage/cost limits, timeouts/retries, secret sanitization, and privacy-bounded prompts.
 - [x] Persist evidence-backed game profiles, listing drafts/versions, localization, generation usage/cost, validation findings, and approval state.
 - [x] Implement deterministic metadata checks; keep generated text editable until human approval.
 - [x] Add the Store Listings dashboard, fact editor, character counters, validation warnings, history, approval, and local JSON export.
-- [x] Run the backend suite (75 passed, 3 skipped), Ruff, Python compilation, and frontend production build locally.
-- [ ] Run PostgreSQL and Docker CI checks; this machine has no Docker executable or `TEST_POSTGRES_URL`, and GitHub currently reports no checks for PR #6.
+- [x] Run the backend suite (82 passed, 3 skipped), Ruff, actionlint, frontend tests (5 passed), npm ci, and frontend production build locally.
+- [x] Add an explicit actionlint job, all-branch push trigger, frontend tests, and a required-checks aggregator that rejects skipped or missing standard jobs.
+- [x] Replace the job-level `runner.temp` context in Android integration with step-level artifact configuration; preserve explicit skipped status for gated real Android acceptance.
+- [x] Bind each version to immutable commit/report/facts/provider/model/prompt/locale/checksum provenance and export from that version.
+- [x] Add generation idempotency, owned expiring cost reservations, conservative recovery, provider usage status, and model-specific price overrides.
+- [x] Prevent edits from overwriting verified facts, persist only edited dashboard fields, and use typed confirmed values for ads/IAP/network availability.
+- [x] Bind approval to saved content hash and current source/facts, require warning acknowledgement, prevent edit/approval races, and create a new immutable version for revisions.
+- [x] Keep mock listing output English-only and mark categories/tags as suggestions.
+- [x] Add frontend tests for profile edits, verified fact locking, dirty state/approval, export, and localization options.
+- [ ] Run PostgreSQL and Docker CI checks; these require the remote service/runner.
 - [ ] Run configured Android acceptance; the fixture/toolchain inputs are still gated and not configured.
 - [ ] Live OpenAI API call; `OPENAI_API_KEY` is not configured, and automated tests use an isolated fake provider.
-- [x] Open separate Phase 4 [PR #6](https://github.com/DEEPANCHAKKARAVARTHIJ/PlayPublish-AI/pull/6); leave unmerged pending review.
+- [x] Phase 4 was merged through [PR #6](https://github.com/DEEPANCHAKKARAVARTHIJ/PlayPublish-AI/pull/6) at `0749d29`.
+- [ ] Open the Phase 4 stabilization PR; leave unmerged pending review.
