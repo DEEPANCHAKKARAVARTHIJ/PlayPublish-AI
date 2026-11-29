@@ -17,7 +17,7 @@ class Settings(BaseSettings):
     analysis_timeout_seconds: int = Field(default=600, gt=30, le=3600, validation_alias="ANALYSIS_TIMEOUT_SECONDS")
     build_worker_image: str | None = Field(
         default=None,
-        pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,255}$",
+        pattern=r"^(?:[A-Za-z0-9][A-Za-z0-9._:/@-]{0,255})?$",
         validation_alias="BUILD_WORKER_IMAGE",
     )
     build_worker_network: str = Field(
