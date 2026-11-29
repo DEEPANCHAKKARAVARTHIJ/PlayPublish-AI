@@ -47,7 +47,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Start API and dashboard
         run: |
-          APP_PASSWORD='ci-test-password-123' APP_AUTH_SECRET='ci-test-signing-secret-that-is-longer-than-32-bytes' docker compose -p playpublish-ci up -d --build
+          APP_USERNAME='developer' APP_PASSWORD='ci-test-password-123' APP_AUTH_SECRET='ci-test-signing-secret-that-is-longer-than-32-bytes' docker compose -p playpublish-ci up -d --build
       - name: Wait for health API and authenticate
         run: |
           api_ready=false
