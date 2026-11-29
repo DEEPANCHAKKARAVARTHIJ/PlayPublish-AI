@@ -127,7 +127,7 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 - [x] Bind approval to saved content hash and current source/facts, require warning acknowledgement, prevent edit/approval races, and create a new immutable version for revisions.
 - [x] Keep mock listing output English-only and mark categories/tags as suggestions.
 - [x] Add frontend tests for profile edits, verified fact locking, dirty state/approval, export, and localization options.
-- [ ] Run PostgreSQL and Docker CI checks; these require the remote service/runner.
+- [x] GitHub Actions run #43 passed actionlint, backend tests/Ruff, PostgreSQL, both Docker image builds, frontend tests/build, Compose smoke, and the required-check aggregator.
 - [ ] Run configured Android acceptance; the fixture/toolchain inputs are still gated and not configured.
 - [ ] Live OpenAI API call; `OPENAI_API_KEY` is not configured, and automated tests use an isolated fake provider.
 - [x] Phase 4 was merged through [PR #6](https://github.com/DEEPANCHAKKARAVARTHIJ/PlayPublish-AI/pull/6) at `0749d29`.
