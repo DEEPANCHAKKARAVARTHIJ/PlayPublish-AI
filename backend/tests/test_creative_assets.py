@@ -6,6 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
+from backend.api.routes import _persist_asset, _target_app_foreground
 from backend.creative_assets import TEMPLATES, create_asset, encode_png, verify_asset
 from backend.main import create_app
 from backend.settings import settings
@@ -64,6 +65,31 @@ def test_duplicate_asset_content_is_reported(asset_client):
     assert any(item["code"] == "duplicate-content" for item in second.json()["findings"])
 
 
+def test_identical_capture_bytes_keep_distinct_provenance(asset_client):
+    app = asset_client.post("/api/v1/applications", json={"name": "Safari", "repository_url": "https://github.com/example/safari"}).json()
+    data = encode_png(create_asset("phone-screenshot", "clean-gameplay-showcase", "Safari"))
+    with asset_client.app.state.session_factory() as db:
+        first = _persist_asset(db, app["id"], "actual-gameplay-capture", data,
+            {"capture_id": "capture-a", "capture_type": "actual-device-screenshot"}, preserve_provenance=True)
+        second = _persist_asset(db, app["id"], "actual-gameplay-capture", data,
+            {"capture_id": "capture-b", "capture_type": "actual-device-screenshot"}, preserve_provenance=True)
+        assert first["sha256"] == second["sha256"]
+        assert first["id"] != second["id"]
+        assert first["provenance"]["capture_id"] != second["provenance"]["capture_id"]
+    derived = asset_client.post(f"/api/v1/applications/{app['id']}/assets/generate", json={
+        "kind": "marketing-screenshot", "template": "clean-gameplay-showcase", "title": "Safari",
+        "source_asset_id": first["id"],
+    })
+    assert derived.status_code == 201, derived.text
+    assert derived.json()["provenance"]["source_provenance"]["capture_id"] == "capture-a"
+
+
+def test_gameplay_capture_requires_target_app_foreground_verification():
+    assert _target_app_foreground("topResumedActivity=ActivityRecord{abc com.example.game/.Main}", "com.example.game")
+    assert not _target_app_foreground("topResumedActivity=ActivityRecord{abc com.other.app/.Main}", "com.example.game")
+    assert not _target_app_foreground("mResumedActivity: unknown", "com.example.game")
+
+
 def test_uploaded_source_is_not_labeled_as_gameplay_and_can_be_processed(asset_client):
     app = asset_client.post("/api/v1/applications", json={"name": "Safari", "repository_url": "https://github.com/example/safari"}).json()
     stream = BytesIO()
@@ -120,3 +146,4 @@ def test_asset_records_survive_server_restart(tmp_path, monkeypatch):
         rows = second.get(f"/api/v1/applications/{created['id']}/assets", headers={"Authorization": f"Bearer {token}"}).json()
         assert rows[0]["sha256"] == asset["sha256"]
         assert rows[0]["integrity_valid"] is True
+
