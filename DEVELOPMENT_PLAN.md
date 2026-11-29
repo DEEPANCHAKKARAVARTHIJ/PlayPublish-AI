@@ -109,7 +109,7 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 - [x] Validate required app ID/version metadata, variant identity and native-library/AAB compatibility before signing; production signing requires matching exact-commit analysis metadata.
 - [x] Make real Android acceptance manually runnable, emit explicit passed/failed/skipped summary, and retain generated APK/AAB plus JSON evidence without credentials.
 - [ ] Run the live Android integration job using approved fixture/image variables; none are configured in the current environment.
-- [ ] Open the targeted integration-fixes PR; leave it unmerged pending user review.
+- [x] Open targeted integration-fixes [PR #5](https://github.com/DEEPANCHAKKARAVARTHIJ/PlayPublish-AI/pull/5); leave it unmerged pending review.
 
 ## Phase 4 acceptance tracking
 

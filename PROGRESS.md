@@ -67,6 +67,8 @@ Phase 3.1 merged into `main` through PR #4 at `290d436`. Its standard CI passed;
 
 Work is underway on `phase-3.1-integration-fixes`. It fixes local Docker image ID handling and environment precedence, adds restricted-network dependency cache preparation followed by offline builds, requires complete artifact identity/version/variant checks before production signing, and requires native ABI/AAB validation. It also adds manual workflow dispatch, an explicit passed/failed/skipped summary, reviewable APK/AAB and JSON evidence upload, and administrator-controlled toolchain provisioning with digest and lock-hash checks.
 
+- Pull request #5 is open for review: https://github.com/DEEPANCHAKKARAVARTHIJ/PlayPublish-AI/pull/5.
+
 - Live Android acceptance is blocked in this environment: Docker is unavailable and the approved fixture/toolchain repository variables are not configured. No software was installed and no SDK terms were accepted. The real build is not marked passed.
 
 ## Phase 4 - AI Store Listing and ASO Generator
