@@ -50,7 +50,7 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 - [ ] Verify a real independently validated, upload-certificate-matched AAB through live internal testing.
 - [x] Phase 7 PR #11 Actions run #71 passed Actionlint, backend/Ruff, PostgreSQL integration, Docker builds, frontend tests/build, Compose smoke and the required-check aggregator; Android build acceptance was skipped because fixture/toolchain inputs were not configured. PR #11 merged at `6aa62c6`.
 - [x] Audit follow-up adds credential-bound expiring approvals, exact-operation previews, guarded API requests, package/principal locks, worker lease fencing, edit state checks, image append previews, and conservative unknown-outcome reconciliation.
-- [x] Local audit follow-up validation: Python 3.13 pytest 119 passed / 4 skipped, Ruff passed, frontend tests 9 passed, and production build passed. PostgreSQL integration and refreshed GitHub Actions checks remain pending in PR #12.
+- [x] Audit follow-up validation: Python 3.13 pytest 119 passed / 4 skipped, Ruff passed, frontend tests 9 passed, and production build passed. GitHub Actions run #78 for PR #12 passed backend tests/Ruff, PostgreSQL integration, Docker builds, frontend tests/build, Compose smoke, Actionlint, and required-check aggregation. Android build acceptance was skipped because fixture/toolchain inputs were absent.
 
 ## Phase 1 acceptance
 

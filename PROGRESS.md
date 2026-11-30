@@ -18,7 +18,7 @@ Phase 6 merged to `main` through PR #10 at commit `8d4f022`. The Phase 5 revert 
 ### Phase 7 validation status
 
 - Latest local audit follow-up validation: `py -3.13 -m pytest -q` passed (119 passed, 4 skipped); `py -3.13 -m ruff check .` passed; frontend tests passed (9); `npm run build` passed. `git diff --check` passes when the Windows CRLF checkout is accounted for.
-- PostgreSQL integration and refreshed GitHub Actions checks are pending in PR #12. Docker and Actionlint are unavailable locally. Existing GitHub Actions run #71 on PR #11 passed Actionlint, backend tests/Ruff, PostgreSQL integration, both Docker builds, frontend tests/build, Compose smoke, and required-check aggregation before these audit corrections; the Android acceptance job was skipped because approved fixture/toolchain inputs were absent.
+- GitHub Actions run #78 for PR #12 passed backend tests/Ruff, PostgreSQL integration, both Docker builds, frontend tests/build, Compose smoke, Actionlint, and required-check aggregation. Android build acceptance was skipped because its approved fixture/toolchain inputs were absent. Existing run #71 on PR #11 also passed the standard checks before this follow-up.
 - The release-manifest flow requires real same-commit build, analysis, approved listing, approved compliance, signing profile, and optional assets; a populated real manifest has not been created.
 
 ## Phase 1 â€” Foundation
