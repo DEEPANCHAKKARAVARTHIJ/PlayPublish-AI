@@ -19,7 +19,7 @@ Phase 6 merged to `main` through PR #10 at commit `8d4f022`. The Phase 5 revert 
 - `py -3.13 -m ruff check backend alembic artifact-validator`: passed.
 - `npm test`: 8 passed. `npm run build`: passed.
 - `git diff --check` (with the Windows CRLF checkout accounted for): passed.
-- Actionlint, Docker image builds, Compose smoke and CI checks could not run locally because Go, actionlint, Docker, and `TEST_POSTGRES_URL` are unavailable. GitHub Actions will run after the feature PR is opened.
+- Local actionlint, Docker and PostgreSQL services were unavailable. GitHub Actions run #71 on PR #11 passed Actionlint, backend tests/Ruff, PostgreSQL integration, both Docker builds, frontend tests/build, Compose smoke, and required-check aggregation. The Android acceptance job was skipped because approved fixture/toolchain inputs were absent.
 - The release-manifest flow requires real same-commit build, analysis, approved listing, approved compliance, signing profile, and optional assets; a populated real manifest has not been created.
 
 ## Phase 1 â€” Foundation

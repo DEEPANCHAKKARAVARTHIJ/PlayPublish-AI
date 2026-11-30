@@ -48,7 +48,7 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 - [x] Harden compliance evidence fingerprints, questionnaire validation, hosted privacy-policy verification, shared AI budget reservation/settlement/recovery helpers, atomic asset writes, release-specific asset exports, and exclusive screenshot-device leases.
 - [ ] Verify Google Play live reads and mutations with explicit access to a test application and approved internal track.
 - [ ] Verify a real independently validated, upload-certificate-matched AAB through live internal testing.
-- [ ] Verify phase CI, including PostgreSQL, Actionlint, Docker build, and Compose smoke jobs.
+- [x] Phase 7 PR #11 Actions run #71 passed Actionlint, backend/Ruff, PostgreSQL integration, Docker builds, frontend tests/build, Compose smoke and the required-check aggregator; Android build acceptance was skipped because fixture/toolchain inputs were not configured.
 
 ## Phase 1 acceptance
 
