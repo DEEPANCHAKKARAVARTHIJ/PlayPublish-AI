@@ -7,10 +7,11 @@ type ManifestDetail = { id: string; manifest: Record<string, unknown>; fingerpri
 type Job = { id: string; manifest_id: string; mode: string; operation: string; state: string; progress: string; error_code?: string | null }
 type Choice = { id: string; label: string; commit_sha?: string; approved?: boolean; sha256?: string; kind?: string }
 type Track = { track_id: string; payload: Record<string, unknown>; observed_at: string }
+type ImagePreview = { id: string; before: Record<string, unknown>; after: Record<string, unknown>; mutation_performed: boolean; verification_status: string }
 type Props = { applicationId: string; packageName: string | null; api: (path: string, init?: RequestInit) => Promise<Response> }
 
-const APPROVALS = ['create_edit', 'upload_aab', 'listing_update', 'image_upload', 'track_update', 'abandon_edit', 'commit_edit', 'send_for_review']
-const OPERATIONS = ['create_edit', 'validate_edit', 'upload_aab', 'sync_listing', 'upload_image', 'update_track', 'commit_edit', 'send_for_review', 'abandon_edit', 'reconcile']
+const APPROVALS = ['create_edit', 'validate_edit', 'reconcile', 'discover_tracks', 'upload_aab', 'listing_update', 'image_upload', 'track_update', 'abandon_edit', 'commit_edit']
+const OPERATIONS = ['create_edit', 'discover_tracks', 'upload_aab', 'sync_listing', 'upload_image', 'update_track', 'validate_edit', 'commit_edit', 'abandon_edit', 'reconcile']
 
 export default function PublishingWorkspace({ applicationId, packageName, api }: Props) {
   const [connection, setConnection] = useState<Connection | null>(null)
@@ -33,6 +34,9 @@ export default function PublishingWorkspace({ applicationId, packageName, api }:
   const [imageType, setImageType] = useState('phoneScreenshots')
   const [imageOrder, setImageOrder] = useState(0)
   const [listingPreview, setListingPreview] = useState<{ id: string; diff: Record<string, { before: unknown; after: unknown }>; mutation_performed: boolean } | null>(null)
+  const [imagePreview, setImagePreview] = useState<ImagePreview | null>(null)
+  const [approvalPreview, setApprovalPreview] = useState<{ action: string; mode: string; operation_payload: Record<string, unknown>; fingerprint: string; external_change_preview: Record<string, unknown> } | null>(null)
+  const [confirmNoUnrelatedChanges, setConfirmNoUnrelatedChanges] = useState(false)
   const [busy, setBusy] = useState(false)
 
   async function refresh() {
@@ -90,9 +94,26 @@ export default function PublishingWorkspace({ applicationId, packageName, api }:
     if (result?.id) await loadManifest(result.id)
   }
   async function approveAction() {
-    const fingerprint = selectedManifest?.approval_fingerprints?.[approval]
-    if (!selectedManifest || !fingerprint) { setNotice('Load a release manifest before approving an action.'); return }
-    await request(`/applications/${applicationId}/google-play/manifests/${selectedManifest.id}/approve`, json({ action: approval, fingerprint, acknowledge_action: true }), 'Action approval recorded for this exact release fingerprint. No external action was performed.')
+    if (!selectedManifest) { setNotice('Load a release manifest before approving an action.'); return }
+    const mappedOperation = approval === 'listing_update' ? 'sync_listing' : approval === 'image_upload' ? 'upload_image' : approval
+    const operationPayload: Record<string, unknown> = {}
+    if (mappedOperation !== 'create_edit') operationPayload.edit_session_id = editSessionId
+    if (mappedOperation === 'sync_listing' && listingPreview) operationPayload.preview_id = listingPreview.id
+    if (mappedOperation === 'upload_image') Object.assign(operationPayload, { preview_id: imagePreview?.id, asset_id: selectedAssetIds[0], locale, image_type: imageType, ordering_index: imageOrder })
+    if (mappedOperation === 'update_track') operationPayload.track = String((selectedManifest.manifest as { track?: string }).track ?? manifestInputs.track)
+    if (mappedOperation === 'commit_edit' && confirmNoUnrelatedChanges) operationPayload.confirm_no_unrelated_pending_changes = true
+    if (mappedOperation !== 'create_edit' && !editSessionId) { setNotice('Provide the exact edit session before requesting this approval.'); return }
+    if (mappedOperation === 'sync_listing' && !listingPreview) { setNotice('Prepare an exact listing before/after preview first.'); return }
+    if (mappedOperation === 'upload_image' && !selectedAssetIds.length) { setNotice('Select an approved image asset first.'); return }
+    if (mappedOperation === 'upload_image' && !imagePreview) { setNotice('Prepare an exact image order and synchronization preview first.'); return }
+    if (mappedOperation === 'commit_edit' && !confirmNoUnrelatedChanges) { setNotice('Confirm that no unrelated Console changes should be submitted with this commit.'); return }
+    if (!approvalPreview || approvalPreview.action !== approval || approvalPreview.mode !== mode || JSON.stringify(approvalPreview.operation_payload) !== JSON.stringify(operationPayload)) {
+      const result = await request(`/applications/${applicationId}/google-play/manifests/${selectedManifest.id}/approval-preview`, json({ action: approval, mode, operation_payload: operationPayload, edit_session_id: operationPayload.edit_session_id ?? null, confirm_no_unrelated_pending_changes: confirmNoUnrelatedChanges }), 'Review the exact external change preview, then confirm the approval.')
+      if (result?.fingerprint) setApprovalPreview({ action: approval, mode, operation_payload: operationPayload, fingerprint: result.fingerprint, external_change_preview: result.external_change_preview })
+      return
+    }
+    const result = await request(`/applications/${applicationId}/google-play/manifests/${selectedManifest.id}/approve`, json({ action: approval, mode, operation_payload: approvalPreview.operation_payload, edit_session_id: approvalPreview.operation_payload.edit_session_id ?? null, external_change_preview: approvalPreview.external_change_preview, fingerprint: approvalPreview.fingerprint, acknowledge_action: true, developer_authorized: true, confirm_no_unrelated_pending_changes: confirmNoUnrelatedChanges }), 'Approval recorded for the exact displayed change. No external action was performed.')
+    if (result) setApprovalPreview(null)
   }
   async function prepareJob() {
     if (!selectedManifest) { setNotice('Select a release manifest first.'); return }
@@ -101,7 +122,7 @@ export default function PublishingWorkspace({ applicationId, packageName, api }:
   }
   async function enqueueOperation() {
     if (!selectedJob) { setNotice('Prepare a publishing job first.'); return }
-    const payload: Record<string, string> = {}
+    const payload: Record<string, unknown> = {}
     if (operation !== 'create_edit') {
       if (!editSessionId) { setNotice('Provide the edit session ID returned by a completed create edit operation.'); return }
       payload.edit_session_id = editSessionId
@@ -112,14 +133,17 @@ export default function PublishingWorkspace({ applicationId, packageName, api }:
     }
     if (operation === 'upload_image') {
       if (!selectedAssetIds.length) { setNotice('Select an approved asset in the release manifest first.'); return }
+      if (!imagePreview) { setNotice('Preview existing and proposed image order before queueing.'); return }
+      payload.preview_id = imagePreview.id
       payload.asset_id = selectedAssetIds[0]
       payload.locale = locale
       payload.image_type = imageType
-      payload.ordering_index = String(imageOrder)
+      payload.ordering_index = imageOrder
     }
     if (operation === 'update_track') {
       payload.track = String((selectedManifest?.manifest as { track?: string } | undefined)?.track ?? manifestInputs.track)
     }
+    if (operation === 'commit_edit' && confirmNoUnrelatedChanges) payload.confirm_no_unrelated_pending_changes = true
     const result = await request(`/applications/${applicationId}/google-play/jobs/${selectedJob.id}/operations`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() }, body: JSON.stringify({ operation, payload }) }, `Operation queued: ${operation}.`)
     if (result?.id) { setSelectedJob(result); setJobs(rows => [result, ...rows]) }
   }
@@ -134,6 +158,13 @@ export default function PublishingWorkspace({ applicationId, packageName, api }:
     const value = await response.json().catch(() => ({}))
     if (!response.ok) { setNotice(value.detail ?? 'Could not prepare listing comparison.'); return }
     setListingPreview(value); setNotice('Listing comparison prepared. No external mutation was performed.')
+  }
+  async function previewImage() {
+    if (!selectedJob || !editSessionId || !selectedAssetIds.length) { setNotice('Select an approved asset and edit session before preparing an image preview.'); return }
+    const response = await api(`/applications/${applicationId}/google-play/jobs/${selectedJob.id}/image-preview`, json({ edit_session_id: editSessionId, asset_id: selectedAssetIds[0], locale, image_type: imageType, ordering_index: imageOrder }))
+    const value = await response.json().catch(() => ({}))
+    if (!response.ok) { setNotice(value.detail ?? 'Could not prepare image synchronization preview.'); return }
+    setImagePreview(value); setApprovalPreview(null); setNotice(`Image order preview prepared (${value.verification_status}). No external mutation was performed.`)
   }
   async function downloadAudit() {
     const response = await api(`/applications/${applicationId}/google-play/audit`)
@@ -154,9 +185,11 @@ export default function PublishingWorkspace({ applicationId, packageName, api }:
     <p className="muted-note">Server validation binds exact commit, AAB checksum/signature, approved listing, selected assets and current compliance evidence. Unknown metadata blocks manifest creation.</p>
     {manifests.length > 0 && <label>Release manifest<select value={selectedManifest?.id ?? ''} onChange={event => void loadManifest(event.target.value)}><option value="">Select manifest</option>{manifests.map(item => <option value={item.id} key={item.id}>{item.version_name} ({item.version_code}) · {item.track} · {item.commit_sha.slice(0, 10)} · {item.approved ? 'approved internally' : 'prepared locally'}</option>)}</select></label>}
     {selectedManifest && <div className="notice"><CheckCircle2 size={16}/><span>{selectedManifest.state} · fingerprint <code>{selectedManifest.fingerprint}</code> · {String((selectedManifest.manifest as { package_name?: string }).package_name ?? '')}</span></div>}
-    <div className="build-controls"><label>Action requiring fresh approval<select value={approval} onChange={event => setApproval(event.target.value)}>{APPROVALS.map(item => <option key={item}>{item}</option>)}</select></label><button className="filter-button" disabled={busy || !selectedManifest} onClick={() => void approveAction()}>Approve exact action</button><button className="filter-button" disabled={busy || !selectedManifest} onClick={() => void prepareJob()}>Prepare publishing job</button></div>
-    <h4>Publishing operations</h4><div className="build-controls"><label>Operation<select value={operation} onChange={event => setOperation(event.target.value)}>{OPERATIONS.map(item => <option key={item}>{item}</option>)}</select></label>{operation !== 'create_edit' && <label>Stored edit session ID<input value={editSessionId} onChange={event => setEditSessionId(event.target.value)} /></label>}{['sync_listing', 'upload_image'].includes(operation) && <label>Locale<input value={locale} onChange={event => setLocale(event.target.value)} /></label>}{operation === 'upload_image' && <><label>Image type<select value={imageType} onChange={event => setImageType(event.target.value)}>{['icon', 'featureGraphic', 'phoneScreenshots', 'sevenInchScreenshots', 'tenInchScreenshots', 'tvScreenshots', 'wearScreenshots'].map(item => <option key={item}>{item}</option>)}</select></label><label>Screenshot order<input type="number" min={0} max={20} value={imageOrder} onChange={event => setImageOrder(Number(event.target.value))} /></label></>}{operation === 'sync_listing' && <button className="filter-button" disabled={busy || !selectedJob} onClick={() => void previewListing()}>Preview listing diff</button>}<button className="primary-button" disabled={busy || !selectedJob || ['queued', 'running'].includes(selectedJob.state)} onClick={() => void enqueueOperation()}>Queue operation</button><button className="filter-button" disabled={!selectedJob} onClick={() => void inspectEdit()}>Inspect edit session</button></div>
+    <div className="build-controls"><label>Action requiring fresh approval<select value={approval} onChange={event => { setApproval(event.target.value); setApprovalPreview(null) }}>{APPROVALS.map(item => <option key={item}>{item}</option>)}</select></label>{approval === 'commit_edit' && <label><input type="checkbox" checked={confirmNoUnrelatedChanges} onChange={event => { setConfirmNoUnrelatedChanges(event.target.checked); setApprovalPreview(null) }}/> I confirm no unrelated Console changes should be submitted with this commit</label>}<button className="filter-button" disabled={busy || !selectedManifest} onClick={() => void approveAction()}>{approvalPreview?.action === approval ? 'Confirm displayed approval' : 'Preview exact approval'}</button><button className="filter-button" disabled={busy || !selectedManifest} onClick={() => void prepareJob()}>Prepare publishing job</button></div>
+    {approvalPreview && <details open><summary>Exact external change preview · {approvalPreview.action} · {approvalPreview.mode}</summary><pre className="build-log">{JSON.stringify(approvalPreview.external_change_preview, null, 2)}</pre><p>Fingerprint <code>{approvalPreview.fingerprint}</code>. Confirming records approval only; it does not contact Google Play.</p></details>}
+    <h4>Publishing operations</h4><div className="build-controls"><label>Operation<select value={operation} onChange={event => setOperation(event.target.value)}>{OPERATIONS.map(item => <option key={item}>{item}</option>)}</select></label>{operation !== 'create_edit' && <label>Stored edit session ID<input value={editSessionId} onChange={event => { setEditSessionId(event.target.value); setApprovalPreview(null); setImagePreview(null) }} /></label>}{['sync_listing', 'upload_image'].includes(operation) && <label>Locale<input value={locale} onChange={event => { setLocale(event.target.value); setImagePreview(null); setApprovalPreview(null) }} /></label>}{operation === 'upload_image' && <><label>Image type<select value={imageType} onChange={event => { setImageType(event.target.value); setImagePreview(null); setApprovalPreview(null) }}>{['icon', 'featureGraphic', 'phoneScreenshots', 'sevenInchScreenshots', 'tenInchScreenshots', 'tvScreenshots', 'wearScreenshots'].map(item => <option key={item}>{item}</option>)}</select></label><label>Screenshot order<input type="number" min={0} max={20} value={imageOrder} onChange={event => { setImageOrder(Number(event.target.value)); setImagePreview(null); setApprovalPreview(null) }} /></label><button className="filter-button" disabled={busy || !selectedJob} onClick={() => void previewImage()}>Preview image sync and order</button></>}{operation === 'sync_listing' && <button className="filter-button" disabled={busy || !selectedJob} onClick={() => void previewListing()}>Preview listing diff</button>}<button className="primary-button" disabled={busy || !selectedJob || ['queued', 'running'].includes(selectedJob.state)} onClick={() => void enqueueOperation()}>Queue operation</button><button className="filter-button" disabled={!selectedJob} onClick={() => void inspectEdit()}>Inspect edit session</button></div>
     {listingPreview && <details open><summary>Existing versus proposed listing · mutation performed: {String(listingPreview.mutation_performed)}</summary><pre className="build-log">{JSON.stringify(listingPreview.diff, null, 2)}</pre></details>}
+    {imagePreview && <details open><summary>Existing versus proposed image order · {imagePreview.verification_status} · mutation performed: {String(imagePreview.mutation_performed)}</summary><pre className="build-log">{JSON.stringify({ before: imagePreview.before, after: imagePreview.after }, null, 2)}</pre></details>}
     {selectedJob && <div className="notice"><Activity size={16}/>{selectedJob.mode.toUpperCase()} · {selectedJob.operation} · {selectedJob.state} · {selectedJob.progress}{selectedJob.error_code ? ` · ${selectedJob.error_code}` : ''}</div>}
     {trackSnapshots.length > 0 && <><h4>Discovered release tracks</h4>{trackSnapshots.map(item => <div key={item.track_id} className="notice"><span>{item.track_id} · {JSON.stringify(item.payload.releases ?? [])} · {item.payload.simulated ? 'simulated snapshot' : 'observed from Google Play'}</span></div>)}</>}
     {jobs.length > 0 && <><h4>Publishing history</h4>{jobs.map(job => <button key={job.id} className="row-action" onClick={() => setSelectedJob(job)}>{job.mode} · {job.operation} · {job.state} · {job.id.slice(0, 8)}</button>)}</>}

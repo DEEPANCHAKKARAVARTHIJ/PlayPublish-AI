@@ -32,7 +32,7 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 | 4 stabilization | CI and Phase 4 correctness/security fixes | Merged to `main` at `bdaf91c` (PR #7) |
 | 5 | Emulator capture and creative assets | Merged through PR #8; screenshot execution now uses a persistent capture queue and exclusive device leases on Phase 7 |
 | 6 | Evidence-backed compliance preparation | Merged through PR #10 at `8d4f022`; live OpenAI provider call remains unverified |
-| 7 | Play Developer API integration | In progress on `phase-7-google-play-api-integration`; API mock/fake transport covered, no live credentials or test application verified |
+| 7 | Play Developer API integration | PR #11 merged to `main` at `6aa62c6`; audit corrections are under review in PR #12 on the same Phase 7 branch; mock/fake transport covered, no live credentials or test application verified |
 | 8 | Play Console browser assistance for unsupported flows | Planned |
 | 9 | Durable orchestration, retries, recovery, cost controls | Planned |
 | 10 | Full dashboard and approval center | Planned |
@@ -48,7 +48,9 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 - [x] Harden compliance evidence fingerprints, questionnaire validation, hosted privacy-policy verification, shared AI budget reservation/settlement/recovery helpers, atomic asset writes, release-specific asset exports, and exclusive screenshot-device leases.
 - [ ] Verify Google Play live reads and mutations with explicit access to a test application and approved internal track.
 - [ ] Verify a real independently validated, upload-certificate-matched AAB through live internal testing.
-- [x] Phase 7 PR #11 Actions run #71 passed Actionlint, backend/Ruff, PostgreSQL integration, Docker builds, frontend tests/build, Compose smoke and the required-check aggregator; Android build acceptance was skipped because fixture/toolchain inputs were not configured.
+- [x] Phase 7 PR #11 Actions run #71 passed Actionlint, backend/Ruff, PostgreSQL integration, Docker builds, frontend tests/build, Compose smoke and the required-check aggregator; Android build acceptance was skipped because fixture/toolchain inputs were not configured. PR #11 merged at `6aa62c6`.
+- [x] Audit follow-up adds credential-bound expiring approvals, exact-operation previews, guarded API requests, package/principal locks, worker lease fencing, edit state checks, image append previews, and conservative unknown-outcome reconciliation.
+- [x] Audit follow-up validation: Python 3.13 pytest 119 passed / 4 skipped, Ruff passed, frontend tests 9 passed, and production build passed. GitHub Actions run #78 for PR #12 passed backend tests/Ruff, PostgreSQL integration, Docker builds, frontend tests/build, Compose smoke, Actionlint, and required-check aggregation. Android build acceptance was skipped because fixture/toolchain inputs were absent.
 
 ## Phase 1 acceptance
 

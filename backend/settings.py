@@ -72,6 +72,7 @@ class Settings(BaseSettings):
     creative_font_path: str | None = Field(default=None, validation_alias="CREATIVE_FONT_PATH")
     google_play_mode: str = Field(default="mock", pattern="^(mock|dry_run|live)$", validation_alias="GOOGLE_PLAY_MODE")
     google_play_credentials_file: str | None = Field(default=None, validation_alias="GOOGLE_PLAY_CREDENTIALS_FILE")
+    google_play_live_test_packages: str = Field(default="", max_length=4000, validation_alias="GOOGLE_PLAY_LIVE_TEST_PACKAGES")
     google_play_request_timeout_seconds: int = Field(default=120, ge=10, le=300, validation_alias="GOOGLE_PLAY_REQUEST_TIMEOUT_SECONDS")
     google_play_allow_production: bool = Field(default=False, validation_alias="GOOGLE_PLAY_ALLOW_PRODUCTION")
 
