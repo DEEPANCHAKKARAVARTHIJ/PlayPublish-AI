@@ -1,13 +1,16 @@
 import json
 import zipfile
+from datetime import UTC, datetime
 from io import BytesIO
 
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
+from sqlalchemy.exc import IntegrityError
 
 from backend.api.routes import _persist_asset, _target_app_foreground
 from backend.creative_assets import TEMPLATES, create_asset, encode_png, verify_asset
+from backend.database.models import CaptureDeviceLease, CaptureJob, ReleaseManifest
 from backend.main import create_app
 from backend.settings import settings
 
@@ -48,11 +51,20 @@ def test_asset_generation_is_persistent_immutable_and_approved_by_checksum(asset
     assert downloaded.status_code == 200
     assert downloaded.headers["content-type"] == "image/png"
     assert asset_client.get(base).json()[0]["sha256"] == item["sha256"]
-    exported = asset_client.get(base + "/export")
+    assert asset_client.get(base + "/export").status_code == 422
+    with asset_client.app.state.session_factory() as db:
+        release = ReleaseManifest(application_id=app["id"], artifact_id="aab", analysis_report_id="analysis",
+            listing_version_id="listing", compliance_report_id="compliance", commit_sha="a" * 40,
+            package_name="com.example.safari", version_code=1, version_name="1.0", artifact_sha256="b" * 64,
+            certificate_sha256="c" * 64, creative_asset_ids=[item["id"]], track="internal", release_notes={},
+            intended_status="draft", manifest={}, fingerprint="d" * 64)
+        db.add(release); db.commit(); release_id = release.id
+    exported = asset_client.get(base + f"/export?manifest_id={release_id}")
     assert exported.status_code == 200
     with zipfile.ZipFile(BytesIO(exported.content)) as archive:
         manifest = json.loads(archive.read("manifest.json"))
-        assert manifest[0]["sha256"] == item["sha256"]
+        assert manifest["release_manifest_id"] == release_id
+        assert manifest["assets"][0]["sha256"] == item["sha256"]
 
 
 def test_duplicate_asset_content_is_reported(asset_client):
@@ -146,4 +158,21 @@ def test_asset_records_survive_server_restart(tmp_path, monkeypatch):
         rows = second.get(f"/api/v1/applications/{created['id']}/assets", headers={"Authorization": f"Bearer {token}"}).json()
         assert rows[0]["sha256"] == asset["sha256"]
         assert rows[0]["integrity_valid"] is True
+
+
+def test_capture_device_lease_prevents_concurrent_jobs_for_one_device(asset_client):
+    app = asset_client.post("/api/v1/applications", json={"name": "Safari", "repository_url": "https://github.com/example/safari"}).json()
+    expiry = datetime.now(UTC)
+    with asset_client.app.state.session_factory() as db:
+        first = CaptureJob(application_id=app["id"], artifact_sha256="a" * 64, source_commit_sha="b" * 40,
+            device_profile={}, scenario_id="scenario-1", device_serial="emulator-5554")
+        db.add(first); db.flush()
+        db.add(CaptureDeviceLease(device_serial="emulator-5554", capture_job_id=first.id, lease_expires_at=expiry))
+        db.commit()
+        second = CaptureJob(application_id=app["id"], artifact_sha256="c" * 64, source_commit_sha="d" * 40,
+            device_profile={}, scenario_id="scenario-2", device_serial="emulator-5554")
+        db.add(second); db.flush()
+        db.add(CaptureDeviceLease(device_serial="emulator-5554", capture_job_id=second.id, lease_expires_at=expiry))
+        with pytest.raises(IntegrityError):
+            db.commit()
 

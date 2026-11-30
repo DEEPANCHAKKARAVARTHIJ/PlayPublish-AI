@@ -1,6 +1,6 @@
 # PlayPublish AI
 
-Local-first workspace for preparing Android game releases for Google Play. Phase 5 creative assets merged into `main` through PR #8 at `920c40b`. Phase 6 compliance preparation is in progress on `phase-6-compliance-agent`. The real Android build integration job was skipped, so no real APK/AAB has yet been built through the application. Store listings, creative assets, and compliance drafts are never submitted automatically.
+Local-first workspace for preparing Android game releases for Google Play. Phase 6 compliance preparation merged into `main` through PR #10 at `8d4f022`. Phase 7 Publishing API integration is under review on `phase-7-google-play-api-integration`. The real Android build integration job was skipped, so no real APK/AAB has yet been built through the application. Google Play Publishing API mock mode is the default; no live Google Play connection or publishing mutation has been verified.
 
 ## Requirements
 
@@ -78,15 +78,43 @@ Static analysis cannot prove runtime behavior, complete data collection, SDK pro
 
 ## Creative assets (Phase 5)
 
-Open an application and select **Creative assets** to create local PNG icons, feature graphics, and marketing layouts from six deterministic templates. You can upload a user-provided image, keep it as a separate original, and use it as a source layer. Generated artwork and actual ADB captures carry separate provenance. Assets are stored immutably by SHA-256, checked on download, can be approved against that checksum, and approved assets can be exported as a ZIP with a manifest.
+Open an application and select **Creative assets** to create local PNG icons, feature graphics, and marketing layouts from six deterministic templates. You can upload a user-provided image, keep it as a separate original, and use it as a source layer. Generated artwork and actual ADB captures carry separate provenance. Assets are stored immutably by SHA-256, checked on download, can be approved against that checksum, and can only be exported as a ZIP through a release manifest that selects the exact approved assets for one package and commit.
 
-ADB readiness lists connected devices, with emulator candidates first. Screenshot scenarios accept only bounded structured actions; select a validated APK and a device explicitly before capture. The API checks that the target app is the foreground app before recording each gameplay screenshot. Actual screenshots have distinct capture provenance even when their bytes match another capture, and can be selected as source artwork for a marketing layout. Capture installs only the selected APK package and never uninstalls apps. Live execution remains locally initiated and requires ADB, a verified APK, a connected device and a scenario. Generated canvases are not gameplay screenshots. Technical image checks do not indicate Google Play policy approval. See the current [Play Console preview asset requirements](https://support.google.com/googleplay/android-developer/answer/9866151?hl=en).
+ADB readiness lists connected devices, with emulator candidates first. Screenshot scenarios accept only bounded structured actions; select a validated APK and a device explicitly before capture. A persistent capture worker checks that the target app is foregrounded before each gameplay screenshot and holds an exclusive expiring lease for the selected device. Actual screenshots have distinct capture provenance even when their bytes match another capture, and can be selected as source artwork for a marketing layout. Capture installs only the selected APK package and never uninstalls apps. Execution requires ADB, a verified APK, a connected device and a scenario. Generated canvases are not gameplay screenshots. Technical image checks do not indicate Google Play policy approval. See the current [Play Console preview asset requirements](https://support.google.com/googleplay/android-developer/answer/9866151?hl=en).
 
-## Compliance preparation (Phase 6)
+## Compliance preparation (Phase 6, merged through PR #10)
 
-Open an application and choose **Compliance** to create a report bound to the latest static analysis commit and, optionally, a build artifact checksum. The workspace keeps evidence separate from owner confirmations and editable questionnaire drafts, leaves undetected data practices unknown, and flags Animal Sound Safari's target audience for explicit owner review. It creates versioned privacy policy drafts with visible missing-information placeholders and supports Markdown, HTML, text and JSON report exports. Public URL checks require HTTPS, resolve and connect only to public IP addresses, do not follow redirects, and cap response reads at 1 MB. Official Play policy URLs and retrieval dates are stored with the report.
+Open an application and choose **Compliance** to create a report bound to a static analysis commit and, optionally, a build artifact checksum. The workspace keeps evidence separate from owner confirmations and strongly typed questionnaire drafts, leaves undetected data practices unknown, and flags Animal Sound Safari's target audience for explicit owner review. It creates versioned privacy policy drafts with visible missing-information placeholders and supports Markdown, HTML, text and JSON report exports. Public URL checks require HTTPS, resolve and connect only to public IP addresses, do not follow redirects, and cap response reads at 1 MB. Official Play policy sources are recorded as references unless the hosted policy content has actually been fetched and compared; a publication date is not represented as a retrieval timestamp.
 
-Compliance preparation is not a legal determination or Google Play approval. Static analysis cannot establish runtime behavior or complete SDK data practices. The privacy policy generator is deterministic. Optional structured OpenAI suggestions use only developer-confirmed facts and the existing generation cost/monthly budget tracking; generated text remains unverified and cannot become a declaration automatically. The provider path is tested with a fake provider, not a live API key. No Play Console requests are made.
+Compliance preparation is not a legal determination or Google Play approval. Static analysis cannot establish runtime behavior or complete SDK data practices. The privacy policy generator is deterministic. Optional structured OpenAI suggestions use only sanitized developer-confirmed facts and shared generation budget controls; generated text remains unverified and cannot become a declaration automatically. The provider path is tested with a fake provider, not a live API key.
+
+## Google Play Publishing workspace (Phase 7)
+
+The application workspace includes a **Google Play publishing** page. It configures mock, dry-run, or backend-only live connection metadata; prepares an immutable release manifest from a verified AAB, analysis, approved listing, approved assets, and approved compliance report; records action-specific approval fingerprints; and queues edit, validation, upload, listing, image, track, commit, and reconciliation operations. A sanitized audit report and release-specific creative asset ZIP are available. Unsupported initial Play Console application registration remains a manual/browser-assisted step for Phase 8.
+
+`GOOGLE_PLAY_MODE=mock` is the default. Mock mode does not load Google credentials or make network requests. Dry-run mode validates locally and does not mutate external state. Live mode requires operator-provisioned `GOOGLE_PLAY_MODE=live`, an approved connection test, and a protected backend credential file reference or application default credentials. Never put service-account JSON or private keys in the repository, `.env` contents that are committed, frontend storage, prompts, logs, or exported reports. Phase 7 does not create Cloud resources, invite service accounts, grant Console access, or enable production rollout. Live validation is limited to an explicitly approved internal testing track and every mutation requires fresh action-specific approval.
+
+The adapter uses Android Publisher API v3 (`edits.insert/get/delete/validate/commit`, edit track/listing/bundle/image methods) with Google's official `google-auth` and generated `google-api-python-client` libraries. Edit validation is not Google review approval. A committed edit is not proof of review submission, tester availability, or production publication. No live credentials or approved test application were available during this implementation; endpoint behavior is validated through local mock/fake transports only. See [Google Play setup](https://developers.google.com/android-publisher/getting_started), [API reference](https://developers.google.com/android-publisher/api-ref/rest), [bundle upload](https://developers.google.com/android-publisher/api-ref/rest/v3/edits.bundles/upload), and [image upload](https://developers.google.com/android-publisher/api-ref/rest/v3/edits.images/upload).
+
+Illustrative manifest shape (placeholder values only; it is not a validated release):
+
+```json
+{
+  "package_name": "<verified Android application ID>",
+  "commit_sha": "<40-character source commit>",
+  "analysis_report_id": "<same-commit analysis report>",
+  "artifact_sha256": "<independently checked AAB SHA-256>",
+  "version_code": "<bundletool-verified integer>",
+  "version_name": "<bundletool-verified value>",
+  "expected_upload_certificate_sha256": "<approved upload certificate fingerprint>",
+  "listing_version_id": "<locally approved same-commit listing>",
+  "approved_creative_assets": [],
+  "compliance_report_id": "<current approved same-commit compliance report>",
+  "track": "internal",
+  "intended_status": "draft",
+  "fingerprint": "<canonical release SHA-256>"
+}
+```
 
 ## Validation
 
@@ -100,7 +128,7 @@ npm test
 npm run build
 ```
 
-CI runs actionlint, backend tests and Ruff, a PostgreSQL 16 migration/API integration test, frontend tests and production build, Docker image builds, and Docker Compose startup/dashboard/health/login smoke checks. A required-checks job fails if any standard job is missing, skipped, or failed. Phase 5 PR #8 standard checks passed; Phase 6 feature-branch checks have not yet run. The separately gated Android acceptance summary reports `SKIPPED` when fixture/toolchain inputs are absent; that result is not a passing real-build test. To run PostgreSQL integration locally, set `TEST_POSTGRES_URL` to a disposable test database. Tests use isolated databases and do not alter the configured application database.
+CI runs actionlint, backend tests and Ruff, a PostgreSQL 16 migration/API integration test, frontend tests and production build, Docker image builds, and Docker Compose startup/dashboard/health/login smoke checks. A required-checks job fails if any standard job is missing, skipped, or failed. Standard Phase 6 PR #10 checks passed. Phase 7 branch CI has not yet run. The separately gated Android acceptance summary reports `SKIPPED` when fixture/toolchain inputs are absent; that result is not a passing real-build test. To run PostgreSQL integration locally, set `TEST_POSTGRES_URL` to a disposable test database. Tests use isolated databases and do not alter the configured application database.
 
 The real Android build acceptance job can be run manually with GitHub Actions `workflow_dispatch`; it requires approved repository variables `ANDROID_FIXTURE_REPOSITORY`, `ANDROID_FIXTURE_COMMIT_SHA`, `ANDROID_TOOLCHAIN_IMAGE`, and `ANDROID_VALIDATOR_BASE`. The administrator-provisioned toolchain workflow is described in [build-worker/README.md](build-worker/README.md). CI checks pinned image digests, builds wrappers, and exercises live GitHub acquisition plus actual APK/AAB builds at the selected immutable commit. Machine-readable reports and APK/AAB artifacts are retained for review without keys or credentials. The job is skipped if its approved inputs are absent; this repository has not yet recorded a successful real build run.
 

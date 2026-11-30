@@ -11,12 +11,19 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, UploadFile, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import FileResponse, StreamingResponse
-from sqlalchemy import case, func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
+from backend.ai_usage import (
+    idempotent_job,
+    record_usage,
+    recover_expired_reservations,
+    reserve_monthly_budget,
+    settle_monthly_budget,
+)
 from backend.analyzer.android import ANALYZER_VERSION
 from backend.api.auth import current_user
 from backend.api.schemas import (
@@ -55,7 +62,6 @@ from backend.database.db import get_db
 from backend.database.models import (
     AIGenerationJob,
     AIUsageMonth,
-    AIUsageRecord,
     AnalysisJob,
     AnalysisReport,
     Application,
@@ -66,11 +72,13 @@ from backend.database.models import (
     AssetVersion,
     BuildArtifact,
     BuildJob,
+    CaptureDeviceLease,
     CaptureJob,
     ConfirmedApplicationFeature,
     EmulatorProfile,
     GameProfile,
     ListingValidationFinding,
+    ReleaseManifest,
     RepositoryConnection,
     ScreenshotScenario,
     SigningProfile,
@@ -277,11 +285,23 @@ def _persist_asset(db: Session, application_id: str, kind: str, data: bytes, pro
         used = sum(item.stat().st_size for item in base.rglob("*") if item.is_file() and not item.is_symlink())
         if used + len(data) > settings.max_creative_asset_storage_mb * 1024 * 1024:
             raise HTTPException(status_code=413, detail="Creative asset storage quota is exhausted")
+        temporary_path = None
         try:
-            with target.open("xb") as stream:
+            with tempfile.NamedTemporaryFile(mode="wb", dir=target.parent, prefix=".asset-", suffix=".tmp", delete=False) as stream:
+                temporary_path = Path(stream.name)
                 stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            # Hard-link publication is atomic and exclusive: a competing writer cannot
+            # expose a partially written target or replace an existing immutable asset.
+            os.link(temporary_path, target)
         except FileExistsError:
             pass
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail="Could not atomically store the creative asset") from exc
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
     if hashlib.sha256(target.read_bytes()).hexdigest() != digest:
         raise HTTPException(status_code=409, detail="Immutable asset collision failed integrity verification")
     job = AssetGenerationJob(application_id=application_id, status="completed")
@@ -417,11 +437,33 @@ def run_screenshot_capture(application_id: str, payload: dict,
         emulator = EmulatorProfile(name=f"{device['profile']} {serial}", adb_serial=serial, disposable=device["disposable"])
         db.add(emulator)
         db.flush()
-    device_profile = {"id": emulator.id, "serial": serial, "profile": device["profile"], "disposable": device["disposable"]}
-    capture = CaptureJob(application_id=application_id, artifact_sha256=artifact.sha256,
-        source_commit_sha=build.commit_sha, device_profile=device_profile,
-        scenario_id=scenario.id, status="running")
-    db.add(capture); db.commit(); db.refresh(capture)
+    device_profile = {"id": emulator.id, "serial": serial, "profile": device["profile"], "disposable": device["disposable"],
+                      "physical_device_confirmed": payload.get("confirm_physical_device") is True}
+    internal_job_id = payload.get("_capture_job_id")
+    if internal_job_id:
+        capture = db.scalar(select(CaptureJob).where(CaptureJob.id == internal_job_id,
+            CaptureJob.application_id == application_id, CaptureJob.status == "running",
+            CaptureJob.worker_id == payload.get("_capture_worker_id")))
+        if capture is None or capture.device_serial != serial:
+            raise HTTPException(status_code=404, detail="Running capture job not found for this worker")
+    else:
+        now = datetime.now(UTC)
+        db.execute(delete(CaptureDeviceLease).where(CaptureDeviceLease.lease_expires_at < now))
+        capture = CaptureJob(application_id=application_id, artifact_sha256=artifact.sha256,
+            source_commit_sha=build.commit_sha, device_profile=device_profile,
+            scenario_id=scenario.id, status="queued", device_serial=serial,
+            deadline_at=now + timedelta(seconds=180), lease_expires_at=now + timedelta(seconds=240))
+        db.add(capture); db.flush()
+        db.add(CaptureDeviceLease(device_serial=serial, capture_job_id=capture.id,
+            lease_expires_at=now + timedelta(seconds=240)))
+        try:
+            db.commit(); db.refresh(capture)
+        except IntegrityError as exc:
+            db.rollback()
+            raise HTTPException(status_code=409, detail="This Android device is already reserved for another screenshot capture") from exc
+        return {"id": capture.id, "status": "queued", "artifact_sha256": artifact.sha256,
+                "source_commit_sha": build.commit_sha, "device_profile": device_profile,
+                "scenario_id": scenario.id, "screenshots": []}
     captured_assets = []
     deadline = datetime.now(UTC) + timedelta(seconds=180)
 
@@ -486,7 +528,7 @@ def run_screenshot_capture(application_id: str, payload: dict,
                 load_image(data)
                 validation = verify_asset(data, "actual-gameplay-capture")
                 asset = _persist_asset(db, application_id, "actual-gameplay-capture", data,
-                    {"origin": "selected-adb-device", "apk_sha256": artifact.sha256,
+                    {"origin": "selected-adb-device", "apk_sha256": artifact.sha256, "capture_id": capture.id,
                      "source_commit_sha": build.commit_sha, "device_profile": capture.device_profile,
                      "scenario_id": scenario.id, "capture_type": "actual-device-screenshot"},
                     preserve_provenance=True)
@@ -502,11 +544,19 @@ def run_screenshot_capture(application_id: str, payload: dict,
         db.commit()
     except Exception as exc:
         capture.status = "cancelled" if isinstance(exc, InterruptedError) else "failed"
+        capture.error_code = "capture_cancelled" if isinstance(exc, InterruptedError) else "capture_failed"
+        capture.worker_id, capture.lease_expires_at = None, None
         db.commit()
         if isinstance(exc, InterruptedError):
             raise HTTPException(status_code=409, detail="Screenshot capture was cancelled") from exc
         message = str(exc) if isinstance(exc, (HTTPException, TimeoutError)) else "Capture failed; device output is not exposed."
         raise HTTPException(status_code=502, detail=message) from exc
+    finally:
+        db.execute(delete(CaptureDeviceLease).where(CaptureDeviceLease.capture_job_id == capture.id))
+        capture.worker_id, capture.lease_expires_at = None, None
+        db.commit()
+    capture.error_code = None
+    capture.worker_id, capture.lease_expires_at = None, None
     return {"id": capture.id, "status": capture.status, "artifact_sha256": capture.artifact_sha256,
             "source_commit_sha": capture.source_commit_sha, "device_profile": capture.device_profile,
             "scenario_id": scenario.id, "screenshots": captured_assets}
@@ -517,9 +567,26 @@ def list_capture_jobs(application_id: str, db: Session = Depends(get_db), _: str
     _application(db, application_id)
     return [{"id": job.id, "status": job.status, "artifact_sha256": job.artifact_sha256,
              "source_commit_sha": job.source_commit_sha, "device_profile": job.device_profile,
-             "scenario_id": job.scenario_id, "cancel_requested": job.cancel_requested}
+             "scenario_id": job.scenario_id, "cancel_requested": job.cancel_requested,
+             "error_code": job.error_code, "created_at": job.created_at.isoformat()}
             for job in db.scalars(select(CaptureJob).where(CaptureJob.application_id == application_id)
                                   .order_by(CaptureJob.created_at.desc()).limit(50))]
+
+
+@router.get("/applications/{application_id}/screenshot-captures/{capture_id}")
+def screenshot_capture_status(application_id: str, capture_id: str,
+                              db: Session = Depends(get_db), _: str = Depends(current_user)) -> dict:
+    job = db.scalar(select(CaptureJob).where(CaptureJob.id == capture_id,
+        CaptureJob.application_id == application_id))
+    if job is None:
+        raise HTTPException(status_code=404, detail="Screenshot capture not found")
+    assets = [item for item in db.scalars(select(AssetVersion).where(
+        AssetVersion.application_id == application_id, AssetVersion.kind == "actual-gameplay-capture"))
+        if item.provenance.get("capture_id") == job.id]
+    return {"id": job.id, "status": job.status, "error_code": job.error_code,
+        "artifact_sha256": job.artifact_sha256, "source_commit_sha": job.source_commit_sha,
+        "device_profile": job.device_profile, "scenario_id": job.scenario_id,
+        "screenshots": [_asset_json(item, db) for item in assets]}
 
 
 @router.post("/applications/{application_id}/screenshot-captures/{capture_id}/cancel")
@@ -537,17 +604,27 @@ def cancel_capture_job(application_id: str, capture_id: str,
 
 
 @router.get("/applications/{application_id}/assets/export")
-def export_approved_assets(application_id: str, db: Session = Depends(get_db), _: str = Depends(current_user)) -> StreamingResponse:
+def export_approved_assets(application_id: str, manifest_id: str = Query(min_length=1, max_length=36),
+                           db: Session = Depends(get_db), _: str = Depends(current_user)) -> StreamingResponse:
     _application(db, application_id)
+    release = db.scalar(select(ReleaseManifest).where(ReleaseManifest.id == manifest_id,
+        ReleaseManifest.application_id == application_id))
+    if release is None:
+        raise HTTPException(status_code=404, detail="Release manifest not found for this application")
+    selected_ids = set(release.creative_asset_ids or [])
+    if not selected_ids:
+        raise HTTPException(status_code=404, detail="This release manifest has no approved creative assets")
     assets = list(db.scalars(select(AssetVersion).where(
         AssetVersion.application_id == application_id,
+        AssetVersion.id.in_(selected_ids),
         AssetVersion.approved_sha256 == AssetVersion.sha256).order_by(AssetVersion.created_at)))
-    if not assets:
-        raise HTTPException(status_code=404, detail="No approved assets are available to export")
+    if len(assets) != len(selected_ids):
+        raise HTTPException(status_code=409, detail="One or more release-bound assets are missing or no longer approved")
     if len(assets) > 40 or sum(item.size_bytes for item in assets) > 100 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="Approved asset export exceeds bounded ZIP limits")
     output = io.BytesIO()
-    manifest = []
+    manifest = {"release_manifest_id": release.id, "release_fingerprint": release.fingerprint,
+        "package_name": release.package_name, "commit_sha": release.commit_sha, "assets": []}
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
         for asset in assets:
             path = _asset_path(asset)
@@ -555,10 +632,10 @@ def export_approved_assets(application_id: str, db: Session = Depends(get_db), _
             if hashlib.sha256(data).hexdigest() != asset.sha256:
                 raise HTTPException(status_code=409, detail="An asset failed checksum verification")
             archive.writestr(f"{asset.kind}/{asset.sha256}.png", data)
-            manifest.append({"kind": asset.kind, "sha256": asset.sha256, "provenance": asset.provenance})
+            manifest["assets"].append({"id": asset.id, "kind": asset.kind, "sha256": asset.sha256, "provenance": asset.provenance})
         archive.writestr("manifest.json", json.dumps(manifest, sort_keys=True, indent=2))
     return StreamingResponse(iter([output.getvalue()]), media_type="application/zip",
-        headers={"Content-Disposition": f"attachment; filename=playpublish-{application_id}-assets.zip"})
+        headers={"Content-Disposition": f"attachment; filename=playpublish-{application_id}-{release.id}-assets.zip"})
 
 
 @router.post("/applications", response_model=ApplicationRead, status_code=status.HTTP_201_CREATED)
@@ -1848,11 +1925,12 @@ def _generation_job_json(job: AIGenerationJob) -> dict:
 
 
 def _generation_replay(db: Session, key: str, fingerprint: str) -> dict | None:
-    existing_job = db.scalar(select(AIGenerationJob).where(AIGenerationJob.idempotency_key == key))
+    try:
+        existing_job = idempotent_job(db, key, fingerprint)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail="Idempotency key was already used for a different listing request") from exc
     if existing_job is None:
         return None
-    if existing_job.request_fingerprint != fingerprint:
-        raise HTTPException(status_code=409, detail="Idempotency key was already used for a different listing request")
     existing_version = db.scalar(select(StoreListingVersion).where(StoreListingVersion.job_id == existing_job.id))
     if existing_job.status == "completed" and existing_version is not None:
         findings = list(db.scalars(select(ListingValidationFinding).where(ListingValidationFinding.version_id == existing_version.id)))
@@ -1877,33 +1955,7 @@ def _allocate_listing_version(db: Session, draft_id: str) -> int:
 
 def _recover_abandoned_generations(db: Session) -> None:
     """Settle expired provider reservations once after a worker/server interruption."""
-    now = datetime.now(UTC)
-    jobs = list(db.scalars(select(AIGenerationJob).where(
-        AIGenerationJob.status == "running",
-        AIGenerationJob.reservation_expires_at.is_not(None),
-        AIGenerationJob.reservation_expires_at < now,
-    )))
-    for job in jobs:
-        amount = job.reservation_usd
-        changed = db.execute(update(AIGenerationJob).where(
-            AIGenerationJob.id == job.id, AIGenerationJob.status == "running",
-            AIGenerationJob.reservation_expires_at < now,
-            AIGenerationJob.reservation_owner == job.reservation_owner,
-        ).values(status="failed", error="Generation lease expired; estimated reserved cost was retained.",
-                 completed_at=now, cost_usd=amount, cost_is_estimate=True, usage_reported=False,
-                 reservation_usd=0.0, reservation_owner=None, reservation_expires_at=None)
-                            .execution_options(synchronize_session=False)).rowcount
-        if changed != 1:
-            continue
-        if amount and job.reservation_month:
-            db.execute(update(AIUsageMonth).where(AIUsageMonth.month == job.reservation_month).values(
-                reserved_usd=case((AIUsageMonth.reserved_usd < amount, 0.0), else_=AIUsageMonth.reserved_usd - amount),
-                spent_usd=AIUsageMonth.spent_usd + amount,
-            ).execution_options(synchronize_session=False))
-            db.add(AIUsageRecord(job_id=job.id, month=job.reservation_month, model=job.model,
-                                 input_tokens=0, output_tokens=0, cost_usd=amount,
-                                 mode=job.mode, cost_is_estimate=True))
-        db.commit()
+    recover_expired_reservations(db)
 
 
 @router.get("/applications/{application_id}/store-listing/profile")
@@ -2036,17 +2088,7 @@ def generate_store_listing(
         reservation = estimate_generation_cost(max(1, serialized_size), 3000, model) * (settings.ai_max_retries + 1)
         if reservation > settings.ai_max_generation_cost_usd:
             raise HTTPException(status_code=429, detail="Estimated generation cost exceeds the per-generation limit")
-        if db.get(AIUsageMonth, month) is None:
-            db.add(AIUsageMonth(month=month, reserved_usd=0.0, spent_usd=0.0))
-            try:
-                db.commit()
-            except IntegrityError:
-                db.rollback()
-        reserved = db.execute(update(AIUsageMonth).where(
-            AIUsageMonth.month == month,
-            AIUsageMonth.spent_usd + AIUsageMonth.reserved_usd + reservation <= settings.ai_monthly_budget_usd,
-        ).values(reserved_usd=AIUsageMonth.reserved_usd + reservation)).rowcount
-        if not reserved:
+        if not reserve_monthly_budget(db, month, reservation, settings.ai_monthly_budget_usd):
             db.rollback()
             raise HTTPException(status_code=429, detail="Monthly AI generation budget is exhausted")
     job = AIGenerationJob(
@@ -2135,13 +2177,8 @@ def generate_store_listing(
             db.rollback()
             raise HTTPException(status_code=409, detail="Generation reservation expired or was recovered; result was discarded")
         if mode == "openai":
-            db.execute(update(AIUsageMonth).where(AIUsageMonth.month == month).values(
-                reserved_usd=case((AIUsageMonth.reserved_usd < reservation, 0.0), else_=AIUsageMonth.reserved_usd - reservation),
-                spent_usd=AIUsageMonth.spent_usd + cost,
-            ))
-        db.add(AIUsageRecord(job_id=job.id, month=month, model=model, input_tokens=input_tokens,
-                             output_tokens=output_tokens, cost_usd=cost, mode=mode,
-                             cost_is_estimate=mode == "openai"))
+            settle_monthly_budget(db, month, reservation, cost)
+        record_usage(db, job, month, input_tokens, output_tokens, cost, estimated=mode == "openai")
         db.commit()
         db.refresh(job)
         db.refresh(version)
@@ -2166,18 +2203,10 @@ def generate_store_listing(
                  reservation_usd=0.0, reservation_owner=None, reservation_expires_at=None)
                               .execution_options(synchronize_session=False)).rowcount
         if failed and owned == 1:
-            db.add(AIUsageRecord(job_id=job.id, month=month, model=model,
-                                 input_tokens=input_tokens, output_tokens=output_tokens,
-                                 cost_usd=failure_cost, mode=mode,
-                                 cost_is_estimate=failed.cost_is_estimate))
+            record_usage(db, job, month, input_tokens, output_tokens, failure_cost,
+                         estimated=failed.cost_is_estimate)
             if mode == "openai" and reservation:
-                db.execute(update(AIUsageMonth).where(AIUsageMonth.month == month).values(
-                    reserved_usd=case(
-                        (AIUsageMonth.reserved_usd < reservation, 0.0),
-                        else_=AIUsageMonth.reserved_usd - reservation,
-                    ),
-                    spent_usd=AIUsageMonth.spent_usd + failure_cost,
-                ))
+                settle_monthly_budget(db, month, reservation, failure_cost)
             db.commit()
         if isinstance(exc, HTTPException):
             raise

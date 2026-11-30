@@ -59,10 +59,12 @@ def test_compliance_draft_keeps_unknown_data_and_owner_confirms_audience(client,
     })
     assert rejected.status_code == 422
     audience = client.put(base + f"/{report['id']}/questionnaires/target_audience", headers=headers, json={
-        "answers": {"owner_confirmed": True, "animal_sound_safari_reviewed": True, "intended_age_groups": ["13-15"]},
+        "answers": {"owner_confirmed": True, "animal_sound_safari_reviewed": True, "intended_age_groups": ["13_15"],
+                    "child_directed": False, "mixed_audience": False},
     })
     assert audience.status_code == 200
-    assert audience.json()["questionnaires"]["target_audience"]["intended_age_groups"] == ["13-15"]
+    assert audience.json()["questionnaires"]["target_audience"]["intended_age_groups"] == ["13_15"]
+    assert audience.json()["questionnaires"]["target_audience"]["mixed_audience"] is False
 
 
 def test_privacy_policy_has_unknown_placeholders_and_exports_formats(client, headers):
@@ -73,6 +75,14 @@ def test_privacy_policy_has_unknown_placeholders_and_exports_formats(client, hea
     assert generated.status_code == 200
     assert "[Developer identity required]" in generated.json()["markdown"]
     assert "[Unknown" in generated.json()["markdown"]
+    for key, value in (("developer_name", "Example Studio"), ("privacy_contact", "privacy@example.test")):
+        saved = client.post(base + f"/{report['id']}/confirmations/{key}", headers=headers,
+            json={"value": value, "evidence": "Reviewed and confirmed by the application owner."})
+        assert saved.status_code == 200
+    revised = client.post(base + f"/{report['id']}/privacy-policy", headers=headers)
+    assert revised.status_code == 200
+    assert "Example Studio" in revised.json()["markdown"]
+    assert "privacy@example.test" in revised.json()["markdown"]
     for fmt, media in (("json", "application/json"), ("markdown", "text/markdown"), ("text", "text/plain"), ("html", "text/html")):
         exported = client.get(base + f"/{report['id']}/export?format={fmt}", headers=headers)
         assert exported.status_code == 200
@@ -104,7 +114,7 @@ def test_compliance_report_and_questionnaires_persist_across_restart(tmp_path):
         path = f"/api/v1/applications/{app['id']}/compliance"
         report = first.post(path, headers=headers, json={}).json()
         first.put(path + f"/{report['id']}/questionnaires/content_rating", headers=headers, json={
-            "answers": {"violence": "no", "fear_or_horror": "unknown"},
+            "answers": {"violence": "no", "fear_or_horror": "review"},
         })
     with TestClient(create_app(**config)) as second:
         login = second.post("/api/v1/auth/login", json={"username": "developer", "password": "test-only-password"}).json()
@@ -112,6 +122,7 @@ def test_compliance_report_and_questionnaires_persist_across_restart(tmp_path):
         rows = second.get(f"/api/v1/applications/{app['id']}/compliance", headers=headers).json()
         assert rows[0]["id"] == report["id"]
         assert rows[0]["questionnaires"]["content_rating"]["violence"] == "no"
+        assert rows[0]["questionnaires"]["content_rating"]["fear_or_horror"] == "review"
 
 
 def test_url_checker_rejects_loopback_private_and_non_https_targets():

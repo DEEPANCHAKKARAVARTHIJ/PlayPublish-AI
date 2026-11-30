@@ -508,8 +508,23 @@ class CaptureJob(Base):
     device_profile: Mapped[dict] = mapped_column(JSON, nullable=False)
     scenario_id: Mapped[str] = mapped_column(ForeignKey("screenshot_scenarios.id"), nullable=False)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="queued")
+    device_serial: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    worker_id: Mapped[str | None] = mapped_column(String(36))
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    deadline_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    error_code: Mapped[str | None] = mapped_column(String(64))
     cancel_requested: Mapped[bool] = mapped_column(default=False, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class CaptureDeviceLease(Base):
+    __tablename__ = "capture_device_leases"
+    __table_args__ = (UniqueConstraint("device_serial", name="uq_capture_device_lease_serial"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    device_serial: Mapped[str] = mapped_column(String(255), nullable=False)
+    capture_job_id: Mapped[str] = mapped_column(ForeignKey("capture_jobs.id"), nullable=False, unique=True)
+    lease_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class CreativeTemplate(Base):
@@ -587,7 +602,9 @@ class PolicySource(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
     url: Mapped[str] = mapped_column(String(1000), nullable=False)
     title: Mapped[str] = mapped_column(String(300), nullable=False)
-    retrieved_date: Mapped[str] = mapped_column(String(10), nullable=False)
+    retrieved_date: Mapped[str | None] = mapped_column(String(10))
+    reference_status: Mapped[str] = mapped_column(String(32), nullable=False, default="referenced_only")
+    referenced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     policy_version: Mapped[str | None] = mapped_column(String(100))
     summary: Mapped[str] = mapped_column(Text, nullable=False)
 
@@ -691,4 +708,185 @@ class DataCollectionDeclaration(Base, ComplianceChildRecord):
     __table_args__ = (UniqueConstraint("report_id", "data_category", name="uq_data_collection_declaration"),)
     report_id: Mapped[str] = mapped_column(ForeignKey("compliance_reports.id"), nullable=False)
     data_category: Mapped[str] = mapped_column(String(100), nullable=False)
+
+
+class GooglePlayConnection(Base):
+    """App-scoped connection metadata; credential values are never persisted here."""
+
+    __tablename__ = "google_play_connections"
+    __table_args__ = (UniqueConstraint("application_id", name="uq_google_play_connection_app"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
+    mode: Mapped[str] = mapped_column(String(16), nullable=False, default="mock")
+    package_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    credential_reference: Mapped[str | None] = mapped_column(String(255))
+    active_edit_job_id: Mapped[str | None] = mapped_column(String(36))
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="not_checked")
+    connection_approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    connection_approved_by: Mapped[str | None] = mapped_column(String(120))
+    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_error_code: Mapped[str | None] = mapped_column(String(64))
+    credential_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+
+
+class ReleaseManifest(Base):
+    __tablename__ = "release_manifests"
+    __table_args__ = (UniqueConstraint("application_id", "fingerprint", name="uq_release_manifest_fingerprint"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
+    artifact_id: Mapped[str] = mapped_column(ForeignKey("build_artifacts.id"), nullable=False)
+    analysis_report_id: Mapped[str] = mapped_column(ForeignKey("analysis_reports.id"), nullable=False)
+    listing_version_id: Mapped[str] = mapped_column(ForeignKey("store_listing_versions.id"), nullable=False)
+    compliance_report_id: Mapped[str] = mapped_column(ForeignKey("compliance_reports.id"), nullable=False)
+    commit_sha: Mapped[str] = mapped_column(String(40), nullable=False)
+    package_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    version_code: Mapped[int] = mapped_column(Integer, nullable=False)
+    version_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    artifact_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    certificate_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    creative_asset_ids: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    track: Mapped[str] = mapped_column(String(80), nullable=False)
+    release_notes: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    intended_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    manifest: Mapped[dict] = mapped_column(JSON, nullable=False)
+    fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    approved_by: Mapped[str | None] = mapped_column(String(120))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class PublishingJob(Base):
+    __tablename__ = "publishing_jobs"
+    __table_args__ = (UniqueConstraint("application_id", "idempotency_key", name="uq_publishing_job_app_idempotency"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
+    manifest_id: Mapped[str] = mapped_column(ForeignKey("release_manifests.id"), nullable=False)
+    mode: Mapped[str] = mapped_column(String(16), nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    operation: Mapped[str] = mapped_column(String(64), nullable=False, default="prepare")
+    operation_payload: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    state: Mapped[str] = mapped_column(String(32), nullable=False, default="prepared")
+    progress: Mapped[str] = mapped_column(String(255), nullable=False, default="Prepared locally")
+    worker_id: Mapped[str | None] = mapped_column(String(36))
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    deadline_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    cancel_requested: Mapped[bool] = mapped_column(default=False, nullable=False)
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+
+
+class PlayEditSession(Base):
+    __tablename__ = "play_edit_sessions"
+    __table_args__ = (UniqueConstraint("application_id", "edit_id", name="uq_play_edit_app_external_id"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
+    job_id: Mapped[str] = mapped_column(ForeignKey("publishing_jobs.id"), nullable=False)
+    package_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    edit_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    state: Mapped[str] = mapped_column(String(32), nullable=False, default="open")
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_reconciled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class BundleUploadRecord(Base):
+    __tablename__ = "bundle_upload_records"
+    __table_args__ = (UniqueConstraint("edit_session_id", "artifact_sha256", name="uq_bundle_upload_edit_sha"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    edit_session_id: Mapped[str] = mapped_column(ForeignKey("play_edit_sessions.id"), nullable=False)
+    artifact_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    version_code: Mapped[int] = mapped_column(Integer, nullable=False)
+    state: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
+    external_sha256: Mapped[str | None] = mapped_column(String(64))
+    external_sha1: Mapped[str | None] = mapped_column(String(40))
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class ListingSyncRecord(Base):
+    __tablename__ = "listing_sync_records"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    edit_session_id: Mapped[str] = mapped_column(ForeignKey("play_edit_sessions.id"), nullable=False)
+    listing_version_id: Mapped[str] = mapped_column(ForeignKey("store_listing_versions.id"), nullable=False)
+    locale: Mapped[str] = mapped_column(String(16), nullable=False)
+    before_snapshot: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    after_snapshot: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    state: Mapped[str] = mapped_column(String(32), nullable=False, default="preview")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class ImageUploadRecord(Base):
+    __tablename__ = "image_upload_records"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    edit_session_id: Mapped[str] = mapped_column(ForeignKey("play_edit_sessions.id"), nullable=False)
+    asset_version_id: Mapped[str] = mapped_column(ForeignKey("asset_versions.id"), nullable=False)
+    locale: Mapped[str] = mapped_column(String(16), nullable=False)
+    image_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    ordering_index: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    state: Mapped[str] = mapped_column(String(32), nullable=False, default="preview")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class TrackSnapshot(Base):
+    __tablename__ = "track_snapshots"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
+    edit_session_id: Mapped[str] = mapped_column(ForeignKey("play_edit_sessions.id"), nullable=False)
+    track_id: Mapped[str] = mapped_column(String(120), nullable=False)
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class PublishingApproval(Base):
+    __tablename__ = "publishing_approvals"
+    __table_args__ = (UniqueConstraint("manifest_id", "action", "fingerprint", name="uq_publishing_approval_action_fingerprint"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
+    manifest_id: Mapped[str] = mapped_column(ForeignKey("release_manifests.id"), nullable=False)
+    action: Mapped[str] = mapped_column(String(64), nullable=False)
+    fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    approved_by: Mapped[str] = mapped_column(String(120), nullable=False)
+    approved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class ExternalOperationAttempt(Base):
+    __tablename__ = "external_operation_attempts"
+    __table_args__ = (UniqueConstraint("application_id", "idempotency_key", name="uq_external_operation_app_idempotency"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
+    job_id: Mapped[str] = mapped_column(ForeignKey("publishing_jobs.id"), nullable=False)
+    operation: Mapped[str] = mapped_column(String(64), nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    request_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    state: Mapped[str] = mapped_column(String(32), nullable=False, default="started")
+    response_summary: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class SanitizedAuditLog(Base):
+    __tablename__ = "sanitized_audit_logs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
+    actor: Mapped[str] = mapped_column(String(120), nullable=False)
+    action: Mapped[str] = mapped_column(String(64), nullable=False)
+    state: Mapped[str] = mapped_column(String(32), nullable=False)
+    fingerprint: Mapped[str | None] = mapped_column(String(64))
+    details: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
