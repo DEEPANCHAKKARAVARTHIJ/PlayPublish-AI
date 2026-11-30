@@ -12,6 +12,7 @@ from backend.api.routes import router
 from backend.compliance import router as compliance_router
 from backend.database import models  # noqa: F401
 from backend.database.db import make_engine
+from backend.publishing import router as publishing_router
 from backend.security.auth import LocalAuth
 from backend.settings import settings
 
@@ -24,6 +25,8 @@ def create_app(
     auth_secret: str | None = None,
     start_analysis_worker: bool = True,
     start_build_worker: bool | None = None,
+    start_publishing_worker: bool | None = None,
+    start_capture_worker: bool | None = None,
 ) -> FastAPI:
     resolved_database_url = database_url or settings.database_url
     resolved_username = auth_username or settings.auth_username
@@ -36,6 +39,8 @@ def create_app(
     auth_values = (resolved_username, resolved_password, resolved_secret)
     local_auth = LocalAuth(*auth_values) if all(auth_values) else None
     run_build_worker = start_analysis_worker if start_build_worker is None else start_build_worker
+    run_publishing_worker = start_analysis_worker if start_publishing_worker is None else start_publishing_worker
+    run_capture_worker = start_analysis_worker if start_capture_worker is None else start_capture_worker
     database_engine = make_engine(resolved_database_url)
 
     @asynccontextmanager
@@ -52,6 +57,8 @@ def create_app(
         command.upgrade(config, "head")
         from backend.workers.analysis import AnalysisWorker
         from backend.workers.builds import BuildWorker
+        from backend.workers.capture import CaptureWorker
+        from backend.workers.publishing import PublishingWorker
 
         if start_analysis_worker:
             worker = AnalysisWorker(application.state.session_factory)
@@ -61,9 +68,21 @@ def create_app(
             build_worker = BuildWorker(application.state.session_factory)
             application.state.build_worker = build_worker
             build_worker.start()
+        if run_publishing_worker:
+            publishing_worker = PublishingWorker(application.state.session_factory)
+            application.state.publishing_worker = publishing_worker
+            publishing_worker.start()
+        if run_capture_worker:
+            capture_worker = CaptureWorker(application.state.session_factory)
+            application.state.capture_worker = capture_worker
+            capture_worker.start()
         yield
         if getattr(application.state, "build_worker", None):
             application.state.build_worker.stop()
+        if getattr(application.state, "publishing_worker", None):
+            application.state.publishing_worker.stop()
+        if getattr(application.state, "capture_worker", None):
+            application.state.capture_worker.stop()
         if getattr(application.state, "analysis_worker", None):
             application.state.analysis_worker.stop()
         database_engine.dispose()
@@ -85,6 +104,7 @@ def create_app(
     application.include_router(auth_router, prefix="/api/v1")
     application.include_router(router, prefix="/api/v1")
     application.include_router(compliance_router, prefix="/api/v1")
+    application.include_router(publishing_router, prefix="/api/v1")
     return application
 
 

@@ -1,5 +1,27 @@
 # Progress
 
+## Current main and Phase 7 status
+
+Phase 6 merged to `main` through PR #10 at commit `8d4f022`. The Phase 5 revert PR #9 was closed without merging. Phase 7 work is being prepared on `phase-7-google-play-api-integration`; no merge or external Google Play mutation has been performed.
+
+### Phase 7 implemented on the feature branch
+
+- Added Android Publisher API v3 integration through official Google auth and API client libraries, with mock mode default and no credentials in the UI/API/database/logs.
+- Added protected connection configuration, explicit connection-check approval, immutable release manifests, exact release/action approval fingerprints, durable publishing jobs/edit records, bundle/listing/image/track records, idempotency, worker leases, unknown-outcome recovery and sanitized audit export.
+- Added action endpoints and a functional application Publishing workspace. Release assets are selected and exported by manifest. Phase 7 live mutations are restricted to a verified connection and the internal testing track; production rollout remains disabled.
+- Tightened compliance questionnaire/readiness checks, secret sanitization, policy reference versus retrieval timestamps, hosted-policy content matching, policy reapproval through immutable versions, and compliance approval freshness.
+- Centralized AI monthly reservation, settlement, idempotency lookup and expired-reservation recovery. Added atomic immutable creative asset publication, persistent screenshot queue execution and unique device leases.
+- No live Google Play credentials, approved test app, or internal track were supplied. All Publishing API behavior must be described as mock/fake-transport validation unless later verified with the user's explicit live test setup.
+
+### Phase 7 validation status
+
+- `py -3.13 -m pytest backend/tests`: 115 passed, 3 skipped. Skips are environment-gated PostgreSQL and real Android acceptance checks; PostgreSQL was not configured locally.
+- `py -3.13 -m ruff check backend alembic artifact-validator`: passed.
+- `npm test`: 8 passed. `npm run build`: passed.
+- `git diff --check` (with the Windows CRLF checkout accounted for): passed.
+- Local actionlint, Docker and PostgreSQL services were unavailable. GitHub Actions run #71 on PR #11 passed Actionlint, backend tests/Ruff, PostgreSQL integration, both Docker builds, frontend tests/build, Compose smoke, and required-check aggregation. The Android acceptance job was skipped because approved fixture/toolchain inputs were absent.
+- The release-manifest flow requires real same-commit build, analysis, approved listing, approved compliance, signing profile, and optional assets; a populated real manifest has not been created.
+
 ## Phase 1 â€” Foundation
 
 Phase 1 is available on `main`. It introduced the FastAPI service, SQLite persistence, dashboard shell, and a mock preparation workflow. The mock workflow does not build/sign artifacts, contact Google Play, or publish.
@@ -101,9 +123,9 @@ Phase 5 merged into `main` through PR #8 at commit `920c40b`. Its GitHub Actions
 - PostgreSQL, Docker image/Compose validation, and actionlint could not run locally: `TEST_POSTGRES_URL`, Docker CLI, and actionlint are unavailable. They remain required in the feature branch Actions checks. No emulator or APK fixture is configured, so live capture was not run.
 - Local generated design examples are under `artifacts/creative-assets/examples/`; these are deterministic design samples, not gameplay screenshots. No published Play assets or Google Play request was made.
 
-## Phase 6 â€” Compliance and Privacy Policy Agent
+## Phase 6 â€” Compliance and Privacy Policy Agent (merged through PR #10)
 
-Phase 6 implementation is underway on `phase-6-compliance-agent`, based on the merged Phase 5 main. A draft revert PR was closed by the user, confirming Phase 5 should be retained. No PR has been created or merged for Phase 6.
+Phase 6 was based on merged Phase 5 main and merged into `main` through PR #10 at `8d4f022`. The Phase 5 revert PR #9 was closed without merging, so Phase 5 remains in `main`.
 
 - Added persistent evidence-bound compliance reports, questionnaire records, policy source records, policy versions, confirmations, findings and approval records through Alembic migration `20261129_0008`.
 - Added authenticated report creation/history/retrieval, evidence snapshots, Data Safety and SDK disclosure drafts, target audience and content rating forms, app access declarations, owner confirmation, privacy policy versioning, internal approval, URL checks and report exports.

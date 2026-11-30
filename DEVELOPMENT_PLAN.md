@@ -30,14 +30,25 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 | 3.1 follow-up | Fix Android integration defects and make real acceptance manually runnable | Merged to `main` at `6f1a15e` (PR #5); live acceptance remains unverified |
 | 4 | Evidence-backed AI store listing and ASO drafts | Merged to `main` through PR #6 at `0749d29`; stabilization in progress on `phase-4-stabilization` |
 | 4 stabilization | CI and Phase 4 correctness/security fixes | Merged to `main` at `bdaf91c` (PR #7) |
-| 5 | Emulator capture and creative assets | Merged through PR #8 at `920c40b`; live capture remains gated, with targeted capture safety fixes on Phase 6 branch |
-| 6 | Evidence-backed compliance preparation | In progress on `phase-6-compliance-agent`; deterministic and structured OpenAI draft paths implemented, live provider call remains unverified |
-| 7 | Play Developer API integration | Planned |
+| 5 | Emulator capture and creative assets | Merged through PR #8; screenshot execution now uses a persistent capture queue and exclusive device leases on Phase 7 |
+| 6 | Evidence-backed compliance preparation | Merged through PR #10 at `8d4f022`; live OpenAI provider call remains unverified |
+| 7 | Play Developer API integration | In progress on `phase-7-google-play-api-integration`; API mock/fake transport covered, no live credentials or test application verified |
 | 8 | Play Console browser assistance for unsupported flows | Planned |
 | 9 | Durable orchestration, retries, recovery, cost controls | Planned |
 | 10 | Full dashboard and approval center | Planned |
 | 11 | Security hardening and cost optimization | Planned |
 | 12 | End-to-end testing track validation | Planned |
+
+## Phase 7 acceptance targets
+
+- [x] Add Google Android Publisher API v3 adapter backed by official Google auth/client libraries; mock remains the default and performs no network requests.
+- [x] Persist Google Play connection metadata, immutable release manifests, approval fingerprints, publishing jobs, edit sessions, upload/sync/snapshot/attempt records, and sanitized audit events through an additive Alembic migration.
+- [x] Add action-specific backend approvals, internal-only rollout boundary, idempotency conflict detection, persistent worker leases, unknown-outcome recovery, and explicit mock/dry-run/live states.
+- [x] Add a per-application Publishing workspace for connection state, evidence selection, release manifests, approvals, job progress/history, and audit export.
+- [x] Harden compliance evidence fingerprints, questionnaire validation, hosted privacy-policy verification, shared AI budget reservation/settlement/recovery helpers, atomic asset writes, release-specific asset exports, and exclusive screenshot-device leases.
+- [ ] Verify Google Play live reads and mutations with explicit access to a test application and approved internal track.
+- [ ] Verify a real independently validated, upload-certificate-matched AAB through live internal testing.
+- [x] Phase 7 PR #11 Actions run #71 passed Actionlint, backend/Ruff, PostgreSQL integration, Docker builds, frontend tests/build, Compose smoke and the required-check aggregator; Android build acceptance was skipped because fixture/toolchain inputs were not configured.
 
 ## Phase 1 acceptance
 
@@ -154,7 +165,7 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 - [ ] PostgreSQL, Docker image/Compose, and actionlint checks are pending feature-branch GitHub Actions; those tools/services are not configured locally.
 - [ ] Live emulator/Animal Sound Safari acceptance remains pending a trusted APK and connected emulator. No gameplay screenshots were fabricated.
 
-## Phase 6 compliance preparation (in progress)
+## Phase 6 compliance preparation (merged through PR #10)
 
 - [x] Branch starts from merged main `920c40b` after the user confirmed Phase 5 should be retained and closed the revert PR.
 - [x] Add versioned compliance reports bound to the app, latest analyzed commit/report, optional build-artifact SHA-256, owner facts and evidence snapshot.
@@ -166,10 +177,10 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 - [x] Reject credentials in compliance questionnaire and confirmation payloads; internal approval is session-derived and bound to evidence fingerprint.
 - [x] Protect external policy URL checking with HTTPS-only URLs, public DNS address validation, pinned public-IP connections, TLS hostname verification, no redirects, bounded timeouts and 1 MB response limits.
 - [x] Ensure gameplay capture only occurs when Android activity inspection confirms the target application is foreground; allow verified gameplay capture as a marketing design source; retain separate records for identical capture bytes.
-- [ ] Finish durable background capture workers, device-level capture leases, recovery, and release-specific asset approval/export before claiming all Phase 5 audit findings are closed.
+- [x] Finish durable background capture workers, device-level capture leases, recovery, and release-specific asset approval/export.
 - [x] Add mock and structured OpenAI recommendation modes. Only owner-confirmed facts are sent, citations must reference supplied fact keys, AI text stays inferred/unverified, idempotency is enforced, and existing generation budget reservations and usage tables are reused.
 - [ ] Verify a live OpenAI compliance call with an approved API key. Current provider tests use a fake client and no live key was configured.
-- [ ] Run full backend/frontend/PG/Docker/Compose/actionlint validation and feature-branch CI.
+- [x] Phase 6 standard GitHub Actions checks passed before merge; Phase 7 CI remains pending on its feature branch.
 - [ ] Test one real Android game analysis and persist a representative compliance report; no local/live owner-source credentials or APK acceptance has been supplied in this turn.
-- [ ] Phase 6 PR not yet created; no Google Play requests or submissions are made.
+- [x] Phase 6 merged through PR #10 at `8d4f022`; no Google Play requests or submissions were made.
 

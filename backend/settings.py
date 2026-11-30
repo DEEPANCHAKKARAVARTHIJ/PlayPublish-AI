@@ -70,6 +70,10 @@ class Settings(BaseSettings):
     creative_asset_dir: str = Field(default="artifacts/creative-assets", validation_alias="CREATIVE_ASSET_DIR")
     max_creative_asset_storage_mb: int = Field(default=10240, gt=0, le=1048576, validation_alias="MAX_CREATIVE_ASSET_STORAGE_MB")
     creative_font_path: str | None = Field(default=None, validation_alias="CREATIVE_FONT_PATH")
+    google_play_mode: str = Field(default="mock", pattern="^(mock|dry_run|live)$", validation_alias="GOOGLE_PLAY_MODE")
+    google_play_credentials_file: str | None = Field(default=None, validation_alias="GOOGLE_PLAY_CREDENTIALS_FILE")
+    google_play_request_timeout_seconds: int = Field(default=120, ge=10, le=300, validation_alias="GOOGLE_PLAY_REQUEST_TIMEOUT_SECONDS")
+    google_play_allow_production: bool = Field(default=False, validation_alias="GOOGLE_PLAY_ALLOW_PRODUCTION")
 
     @field_validator("build_worker_image", "build_validator_image")
     @classmethod

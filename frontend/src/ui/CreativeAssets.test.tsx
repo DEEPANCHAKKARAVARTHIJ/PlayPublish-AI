@@ -13,6 +13,7 @@ describe('CreativeAssets', () => {
       else if (path.endsWith('/assets/templates')) data = { device_readiness: { available: false, devices: [], message: 'ADB unavailable' } }
       else if (path.endsWith('/screenshot-scenarios')) data = []
       else if (path.endsWith('/builds')) data = []
+      else if (path.endsWith('/google-play/manifests')) data = []
       else if (path.endsWith('/assets/generate')) data = { id: 'asset-1' }
       return { ok: true, json: async () => data, blob: async () => new Blob() } as Response
     })
