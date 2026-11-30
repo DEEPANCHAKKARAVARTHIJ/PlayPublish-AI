@@ -2,24 +2,23 @@
 
 ## Current main and Phase 7 status
 
-Phase 6 merged to `main` through PR #10 at commit `8d4f022`. The Phase 5 revert PR #9 was closed without merging. Phase 7 work is being prepared on `phase-7-google-play-api-integration`; no merge or external Google Play mutation has been performed.
+Phase 6 merged to `main` through PR #10 at commit `8d4f022`. The Phase 5 revert PR #9 was closed without merging. Phase 7 audit corrections are in progress on the existing `phase-7-google-play-api-integration` branch and PR #11; no merge or external Google Play mutation has been performed.
 
 ### Phase 7 implemented on the feature branch
 
 - Added Android Publisher API v3 integration through official Google auth and API client libraries, with mock mode default and no credentials in the UI/API/database/logs.
 - Added protected connection configuration, explicit connection-check approval, immutable release manifests, exact release/action approval fingerprints, durable publishing jobs/edit records, bundle/listing/image/track records, idempotency, worker leases, unknown-outcome recovery and sanitized audit export.
 - Added action endpoints and a functional application Publishing workspace. Release assets are selected and exported by manifest. Phase 7 live mutations are restricted to a verified connection and the internal testing track; production rollout remains disabled.
+- The audit follow-up binds short-lived approvals to the exact operation preview, immutable release evidence, execution mode, package, edit and authorized credential identity. Live calls recheck configuration, credential identity, evidence freshness and worker lease; package/principal and per-edit operation locks serialize mutations.
+- Commit uses `ERROR_IF_IN_REVIEW` and holds changes for manual Console review. Track updates preserve existing releases; image uploads use an approved before/after append preview and never delete existing images. Uncertain external outcomes remain unknown and retain the package lock until reconciliation.
 - Tightened compliance questionnaire/readiness checks, secret sanitization, policy reference versus retrieval timestamps, hosted-policy content matching, policy reapproval through immutable versions, and compliance approval freshness.
 - Centralized AI monthly reservation, settlement, idempotency lookup and expired-reservation recovery. Added atomic immutable creative asset publication, persistent screenshot queue execution and unique device leases.
 - No live Google Play credentials, approved test app, or internal track were supplied. All Publishing API behavior must be described as mock/fake-transport validation unless later verified with the user's explicit live test setup.
 
 ### Phase 7 validation status
 
-- `py -3.13 -m pytest backend/tests`: 115 passed, 3 skipped. Skips are environment-gated PostgreSQL and real Android acceptance checks; PostgreSQL was not configured locally.
-- `py -3.13 -m ruff check backend alembic artifact-validator`: passed.
-- `npm test`: 8 passed. `npm run build`: passed.
-- `git diff --check` (with the Windows CRLF checkout accounted for): passed.
-- Local actionlint, Docker and PostgreSQL services were unavailable. GitHub Actions run #71 on PR #11 passed Actionlint, backend tests/Ruff, PostgreSQL integration, both Docker builds, frontend tests/build, Compose smoke, and required-check aggregation. The Android acceptance job was skipped because approved fixture/toolchain inputs were absent.
+- Latest local audit follow-up validation: `py -3.13 -m pytest -q` passed (119 passed, 4 skipped); `py -3.13 -m ruff check .` passed; frontend tests passed (8); `npm run build` passed. `git diff --check` passes when the Windows CRLF checkout is accounted for.
+- PostgreSQL integration and refreshed GitHub Actions checks are pending for the follow-up push. Docker and Actionlint are unavailable locally. Existing GitHub Actions run #71 on PR #11 passed Actionlint, backend tests/Ruff, PostgreSQL integration, both Docker builds, frontend tests/build, Compose smoke, and required-check aggregation before these audit corrections; the Android acceptance job was skipped because approved fixture/toolchain inputs were absent.
 - The release-manifest flow requires real same-commit build, analysis, approved listing, approved compliance, signing profile, and optional assets; a populated real manifest has not been created.
 
 ## Phase 1 â€” Foundation

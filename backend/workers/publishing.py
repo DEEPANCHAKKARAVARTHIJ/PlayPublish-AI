@@ -10,16 +10,23 @@ from sqlalchemy.orm import sessionmaker
 from backend.database.models import (
     ExternalOperationAttempt,
     GooglePlayConnection,
+    PlayEditSession,
     PublishingJob,
     ReleaseManifest,
 )
 from backend.google_play import GooglePlayError
-from backend.publishing import LIVE_MUTATIONS, execute_publishing_operation
+from backend.publishing import LIVE_MUTATIONS, _release_package_lock, execute_publishing_operation
 
 LEASE_SECONDS = 45
 
 
-def _heartbeat(factory: sessionmaker, job_id: str, worker_id: str) -> threading.Event:
+def _utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+def _heartbeat(factory: sessionmaker, job_id: str, worker_id: str, generation: int) -> threading.Event:
     stopped = threading.Event()
 
     def run() -> None:
@@ -27,9 +34,10 @@ def _heartbeat(factory: sessionmaker, job_id: str, worker_id: str) -> threading.
             now = datetime.now(UTC)
             with factory() as db:
                 row = db.get(PublishingJob, job_id)
-                if not row or row.worker_id != worker_id or row.state != "running":
+                if (not row or row.worker_id != worker_id or row.lease_generation != generation
+                        or row.state != "running"):
                     return
-                if row.deadline_at and row.deadline_at <= now:
+                if _utc(row.deadline_at) and _utc(row.deadline_at) <= now:
                     row.cancel_requested = True
                 row.heartbeat_at, row.lease_expires_at = now, now + timedelta(seconds=LEASE_SECONDS)
                 db.commit()
@@ -51,13 +59,30 @@ def process_queued_job(factory: sessionmaker, worker_id: str | None = None) -> b
         if row.state == "running" and row.mode == "live" and row.operation in LIVE_MUTATIONS:
             row.state, row.error_code, row.progress = "unknown", "worker_restart_outcome_unknown", "Prior external mutation outcome is unknown; reconcile before retrying"
             row.worker_id, row.lease_expires_at = None, None
+            row.lease_generation += 1
             for attempt in db.scalars(select(ExternalOperationAttempt).where(ExternalOperationAttempt.job_id == row.id)):
                 attempt.state, attempt.error_code = "unknown", row.error_code
+            edit_id = (row.operation_payload or {}).get("edit_session_id")
+            if edit_id:
+                db.execute(update(PlayEditSession).where(
+                    PlayEditSession.id == edit_id, PlayEditSession.active_operation_job_id == row.id
+                ).values(active_operation_job_id=None))
             db.commit()
             return True
-        if row.deadline_at and row.deadline_at <= now:
+        if _utc(row.deadline_at) and _utc(row.deadline_at) <= now:
             row.state, row.error_code, row.progress = "failed", "deadline_exceeded", "Publishing operation exceeded its execution deadline"
             row.worker_id, row.lease_expires_at = None, None
+            edit_id = (row.operation_payload or {}).get("edit_session_id")
+            if edit_id:
+                db.execute(update(PlayEditSession).where(
+                    PlayEditSession.id == edit_id, PlayEditSession.active_operation_job_id == row.id
+                ).values(active_operation_job_id=None))
+            if row.operation == "create_edit":
+                connection = db.scalar(select(GooglePlayConnection).where(
+                    GooglePlayConnection.application_id == row.application_id))
+                if connection and connection.active_edit_job_id == row.id:
+                    connection.active_edit_job_id = None
+                _release_package_lock(db, row.id)
             db.commit()
             return True
         job_id = row.id
@@ -66,54 +91,84 @@ def process_queued_job(factory: sessionmaker, worker_id: str | None = None) -> b
                 or_(PublishingJob.lease_expires_at.is_(None), PublishingJob.lease_expires_at < now))))
             .values(state="running", worker_id=worker_id, heartbeat_at=now,
                 lease_expires_at=now + timedelta(seconds=LEASE_SECONDS),
+                lease_generation=PublishingJob.lease_generation + 1,
                 progress="Publishing operation is running", updated_at=now))
         if changed.rowcount != 1:
             db.rollback()
             return False
         db.commit()
+        claimed = db.get(PublishingJob, job_id)
+        generation = claimed.lease_generation
 
-    beat = _heartbeat(factory, job_id, worker_id)
+    beat = _heartbeat(factory, job_id, worker_id, generation)
     try:
         with factory() as db:
             job = db.get(PublishingJob, job_id)
             manifest = db.get(ReleaseManifest, job.manifest_id) if job else None
-            if not job or not manifest or job.worker_id != worker_id:
+            if (not job or not manifest or job.worker_id != worker_id
+                    or job.lease_generation != generation or job.state != "running"):
                 return True
             execute_publishing_operation(db, job, manifest)
-            job.worker_id, job.heartbeat_at, job.lease_expires_at = None, datetime.now(UTC), None
-            job.updated_at = datetime.now(UTC)
+            completed = db.execute(update(PublishingJob).where(
+                PublishingJob.id == job_id, PublishingJob.worker_id == worker_id,
+                PublishingJob.lease_generation == generation
+            ).values(worker_id=None, heartbeat_at=datetime.now(UTC), lease_expires_at=None,
+                     updated_at=datetime.now(UTC)))
+            if completed.rowcount != 1:
+                db.rollback()
+                return True
+            edit_id = (job.operation_payload or {}).get("edit_session_id")
+            if edit_id:
+                db.execute(update(PlayEditSession).where(
+                    PlayEditSession.id == edit_id,
+                    PlayEditSession.active_operation_job_id == job_id
+                ).values(active_operation_job_id=None))
             db.commit()
     except GooglePlayError as exc:
         with factory() as db:
             job = db.get(PublishingJob, job_id)
-            if job and job.worker_id == worker_id:
+            if job and job.worker_id == worker_id and job.lease_generation == generation:
                 job.state = "unknown" if exc.outcome_unknown else "failed"
                 job.error_code = exc.code
                 job.progress = "External outcome is unknown; reconcile before retry" if exc.outcome_unknown else "Publishing operation failed; no automatic retry was attempted"
                 if job.operation == "create_edit" and not exc.outcome_unknown:
                     connection = db.scalar(select(GooglePlayConnection).where(
                         GooglePlayConnection.application_id == job.application_id))
-                    if connection and connection.active_edit_job_id == job.id:
+                    persisted_edit = db.scalar(select(PlayEditSession).where(PlayEditSession.job_id == job.id))
+                    if not persisted_edit and connection and connection.active_edit_job_id == job.id:
                         connection.active_edit_job_id = None
                 job.worker_id, job.lease_expires_at = None, None
                 for attempt in db.scalars(select(ExternalOperationAttempt).where(ExternalOperationAttempt.job_id == job.id)):
                     attempt.state, attempt.error_code = job.state, exc.code
+                edit_id = (job.operation_payload or {}).get("edit_session_id")
+                if edit_id:
+                    db.execute(update(PlayEditSession).where(
+                        PlayEditSession.id == edit_id,
+                        PlayEditSession.active_operation_job_id == job.id
+                    ).values(active_operation_job_id=None))
                 db.commit()
     except Exception:  # noqa: BLE001 - persist a sanitized failure when an adapter or database boundary fails
         with factory() as db:
             job = db.get(PublishingJob, job_id)
-            if job and job.worker_id == worker_id:
+            if job and job.worker_id == worker_id and job.lease_generation == generation:
                 unknown = job.mode == "live" and job.operation in LIVE_MUTATIONS
                 job.state, job.error_code = ("unknown", "internal_operation_outcome_unknown") if unknown else ("failed", "internal_operation_error")
                 job.progress = "Publishing operation failed; sensitive upstream detail was withheld"
                 if job.operation == "create_edit" and not unknown:
                     connection = db.scalar(select(GooglePlayConnection).where(
                         GooglePlayConnection.application_id == job.application_id))
-                    if connection and connection.active_edit_job_id == job.id:
+                    persisted_edit = db.scalar(select(PlayEditSession).where(PlayEditSession.job_id == job.id))
+                    if not persisted_edit and connection and connection.active_edit_job_id == job.id:
                         connection.active_edit_job_id = None
                 job.worker_id, job.lease_expires_at = None, None
                 for attempt in db.scalars(select(ExternalOperationAttempt).where(ExternalOperationAttempt.job_id == job.id)):
                     attempt.state, attempt.error_code = "failed", job.error_code
+                edit_id = (job.operation_payload or {}).get("edit_session_id")
+                if edit_id:
+                    db.execute(update(PlayEditSession).where(
+                        PlayEditSession.id == edit_id,
+                        PlayEditSession.active_operation_job_id == job.id
+                    ).values(active_operation_job_id=None))
                 db.commit()
     finally:
         beat.set()
@@ -139,6 +194,12 @@ class PublishingWorker:
                     row.state, row.error_code = "queued", None
                     row.progress = "Recovered safely after server restart"
                 row.worker_id, row.lease_expires_at = None, None
+                row.lease_generation += 1
+                edit_id = (row.operation_payload or {}).get("edit_session_id")
+                if edit_id:
+                    db.execute(update(PlayEditSession).where(
+                        PlayEditSession.id == edit_id, PlayEditSession.active_operation_job_id == row.id
+                    ).values(active_operation_job_id=None))
             db.commit()
         self.thread = threading.Thread(target=self._run, name="playpublish-google-play", daemon=True)
         self.thread.start()

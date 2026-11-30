@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import secrets
 import time
 from pathlib import Path
@@ -63,6 +64,9 @@ class MockGooglePlayClient:
     def update_listing(self, edit_id: str, locale: str, fields: dict[str, str]) -> dict:
         return {"language": locale, **fields, "simulated": True}
 
+    def images(self, edit_id: str, locale: str, image_type: str) -> list[dict]:
+        return []
+
     def upload_image(self, edit_id: str, locale: str, image_type: str, path: Path) -> dict:
         return {"id": "mock-image", "language": locale, "imageType": image_type,
                 "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "simulated": True}
@@ -70,15 +74,25 @@ class MockGooglePlayClient:
     def update_track(self, edit_id: str, track_id: str, release: dict) -> dict:
         return {"track": track_id, "releases": [release], "simulated": True}
 
+    def reconcile_track(self, track_id: str) -> dict:
+        return {"track": track_id, "releases": [], "simulated": True}
+
 
 class GooglePlayApiClient:
     """Official google-auth credentials and generated Android Publisher v3 client."""
 
     simulated = False
 
-    def __init__(self, package_name: str):
+    def __init__(self, package_name: str, *, credential_reference: str | None = None, before_request=None):
         self.package_name = package_name
+        self.credential_reference = credential_reference
+        self.before_request = before_request
         self._service: Any | None = None
+        self._credential_identity_hash: str | None = None
+
+    @property
+    def credential_identity_hash(self) -> str | None:
+        return self._credential_identity_hash
 
     def _api(self):
         if self._service is not None:
@@ -92,14 +106,27 @@ class GooglePlayApiClient:
         except ImportError as exc:
             raise GooglePlayError("client_library_missing", "Google API client libraries are unavailable.") from exc
         try:
-            if settings.google_play_credentials_file:
+            if self.credential_reference == "service_account_file_env":
+                if not settings.google_play_credentials_file:
+                    raise GooglePlayError("credential_configuration", "The selected protected credential reference is not configured.")
                 credential_path = Path(settings.google_play_credentials_file).expanduser().resolve(strict=True)
                 if not credential_path.is_file() or credential_path.stat().st_size > 256 * 1024:
                     raise GooglePlayError("credential_configuration", "Configured service-account reference is not a bounded regular file.")
+                with credential_path.open("r", encoding="utf-8") as source:
+                    service_account_email = json.load(source).get("client_email")
                 credentials = service_account.Credentials.from_service_account_file(
                     str(credential_path), scopes=[ANDROID_PUBLISHER_SCOPE])
-            else:
+            elif self.credential_reference in (None, "application_default_credentials"):
                 credentials, _ = google.auth.default(scopes=[ANDROID_PUBLISHER_SCOPE])
+                service_account_email = (getattr(credentials, "service_account_email", None)
+                                         or getattr(credentials, "account", None))
+            else:
+                raise GooglePlayError("credential_configuration", "Unsupported credential source was selected.")
+            if not isinstance(service_account_email, str) or "@" not in service_account_email:
+                raise GooglePlayError("credential_identity_unavailable", "The configured Google credential has no verifiable principal identity.")
+            self._credential_identity_hash = hashlib.sha256(
+                service_account_email.strip().casefold().encode("utf-8")
+            ).hexdigest()
             http = google_auth_httplib2.AuthorizedHttp(
                 credentials, http=httplib2.Http(timeout=settings.google_play_request_timeout_seconds))
             self._service = build("androidpublisher", "v3", http=http, cache_discovery=False)
@@ -110,9 +137,11 @@ class GooglePlayApiClient:
             raise GooglePlayError("authentication", "Google credentials could not be loaded or refreshed.") from None
 
     def _execute(self, operation: str, request):
-        safe_to_retry = operation in {"edit retrieval", "track discovery", "listing retrieval", "bundle history retrieval"}
+        safe_to_retry = operation in {"edit retrieval", "track discovery", "listing retrieval", "image retrieval", "bundle history retrieval", "release reconciliation"}
         for attempt in range(3 if safe_to_retry else 1):
             try:
+                if self.before_request:
+                    self.before_request(self)
                 return request.execute(num_retries=0)
             except Exception as exc:  # noqa: BLE001 - HTTPError types vary across generated API client versions
                 response = getattr(exc, "resp", None)
@@ -134,15 +163,19 @@ class GooglePlayApiClient:
         return self._execute("edit deletion", self._api().edits().delete(packageName=self.package_name, editId=edit_id))
 
     def validate_edit(self, edit_id: str) -> dict:
-        return self._execute("edit validation", self._api().edits().validate(packageName=self.package_name, editId=edit_id, body={}))
+        return self._execute("edit validation", self._api().edits().validate(packageName=self.package_name, editId=edit_id))
 
     def commit_edit(self, edit_id: str, *, changes_not_sent_for_review: bool = False) -> dict:
         return self._execute("edit commit", self._api().edits().commit(packageName=self.package_name, editId=edit_id,
-                            changesNotSentForReview=changes_not_sent_for_review))
+                            changesNotSentForReview=changes_not_sent_for_review,
+                            changesInReviewBehavior="ERROR_IF_IN_REVIEW"))
 
     def tracks(self, edit_id: str) -> list[dict]:
         result = self._execute("track discovery", self._api().edits().tracks().list(packageName=self.package_name, editId=edit_id))
         return result.get("tracks", [])
+
+    def application(self) -> dict:
+        return self._execute("application retrieval", self._api().applications().get(packageName=self.package_name))
 
     def listings(self, edit_id: str) -> list[dict]:
         result = self._execute("listing retrieval", self._api().edits().listings().list(packageName=self.package_name, editId=edit_id))
@@ -175,16 +208,27 @@ class GooglePlayApiClient:
             language=locale, imageType=image_type, media_body=media)
         return self._execute("image upload", request)
 
-    def update_track(self, edit_id: str, track_id: str, release: dict) -> dict:
+    def images(self, edit_id: str, locale: str, image_type: str) -> list[dict]:
+        result = self._execute("image retrieval", self._api().edits().images().list(
+            packageName=self.package_name, editId=edit_id, language=locale, imageType=image_type))
+        return result.get("images", [])
+
+    def update_track(self, edit_id: str, track_id: str, track: dict) -> dict:
         return self._execute("track update", self._api().edits().tracks().update(
-            packageName=self.package_name, editId=edit_id, track=track_id, body={"track": track_id, "releases": [release]}))
+            packageName=self.package_name, editId=edit_id, track=track_id, body=track))
+
+    def reconcile_track(self, track_id: str) -> dict:
+        parent = f"applications/{self.package_name}/tracks/{track_id}"
+        result = self._execute("release reconciliation",
+            self._api().applications().tracks().releases().list(parent=parent))
+        return {"track": track_id, "releases": result.get("releases", [])}
 
 
-def make_publisher(mode: str, package_name: str):
+def make_publisher(mode: str, package_name: str, *, credential_reference: str | None = None, before_request=None):
     if mode == "mock":
         return MockGooglePlayClient(package_name)
     if mode in {"dry_run", "live"}:
         if mode == "dry_run":
             return None
-        return GooglePlayApiClient(package_name)
+        return GooglePlayApiClient(package_name, credential_reference=credential_reference, before_request=before_request)
     raise GooglePlayError("invalid_mode", "Unknown Google Play integration mode.")

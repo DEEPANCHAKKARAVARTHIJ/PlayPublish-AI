@@ -4,6 +4,7 @@ from uuid import uuid4
 
 from sqlalchemy import (
     JSON,
+    Boolean,
     DateTime,
     ForeignKey,
     Index,
@@ -721,9 +722,12 @@ class GooglePlayConnection(Base):
     mode: Mapped[str] = mapped_column(String(16), nullable=False, default="mock")
     package_name: Mapped[str] = mapped_column(String(255), nullable=False)
     credential_reference: Mapped[str | None] = mapped_column(String(255))
+    credential_identity_hash: Mapped[str | None] = mapped_column(String(64))
+    approved_credential_identity_hash: Mapped[str | None] = mapped_column(String(64))
     active_edit_job_id: Mapped[str | None] = mapped_column(String(36))
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="not_checked")
     connection_approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    connection_approval_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     connection_approved_by: Mapped[str | None] = mapped_column(String(120))
     last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_error_code: Mapped[str | None] = mapped_column(String(64))
@@ -752,6 +756,10 @@ class ReleaseManifest(Base):
     track: Mapped[str] = mapped_column(String(80), nullable=False)
     release_notes: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     intended_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    execution_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="mock")
+    credential_identity_hash: Mapped[str | None] = mapped_column(String(64))
+    required_operations: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    excluded_operations: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     manifest: Mapped[dict] = mapped_column(JSON, nullable=False)
     fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
     approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -775,6 +783,7 @@ class PublishingJob(Base):
     worker_id: Mapped[str | None] = mapped_column(String(36))
     heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    lease_generation: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     deadline_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     cancel_requested: Mapped[bool] = mapped_column(default=False, nullable=False)
     error_code: Mapped[str | None] = mapped_column(String(64))
@@ -791,7 +800,12 @@ class PlayEditSession(Base):
     job_id: Mapped[str] = mapped_column(ForeignKey("publishing_jobs.id"), nullable=False)
     package_name: Mapped[str] = mapped_column(String(255), nullable=False)
     edit_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    mode: Mapped[str] = mapped_column(String(16), nullable=False, default="mock")
+    credential_identity_hash: Mapped[str | None] = mapped_column(String(64))
+    active_operation_job_id: Mapped[str | None] = mapped_column(String(36))
     state: Mapped[str] = mapped_column(String(32), nullable=False, default="open")
+    content_fingerprint: Mapped[str | None] = mapped_column(String(64))
+    validated_fingerprint: Mapped[str | None] = mapped_column(String(64))
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_reconciled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
@@ -834,6 +848,9 @@ class ImageUploadRecord(Base):
     locale: Mapped[str] = mapped_column(String(16), nullable=False)
     image_type: Mapped[str] = mapped_column(String(32), nullable=False)
     ordering_index: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    before_snapshot: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    after_snapshot: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    external_response: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     state: Mapped[str] = mapped_column(String(32), nullable=False, default="preview")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
@@ -858,6 +875,15 @@ class PublishingApproval(Base):
     manifest_id: Mapped[str] = mapped_column(ForeignKey("release_manifests.id"), nullable=False)
     action: Mapped[str] = mapped_column(String(64), nullable=False)
     fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    execution_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="mock")
+    credential_identity_hash: Mapped[str | None] = mapped_column(String(64))
+    operation_payload_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    destination_track: Mapped[str] = mapped_column(String(80), nullable=False, default="")
+    edit_session_id: Mapped[str | None] = mapped_column(String(36))
+    preview_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    developer_authorized: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    external_change_preview: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     approved_by: Mapped[str] = mapped_column(String(120), nullable=False)
     approved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
@@ -889,4 +915,18 @@ class SanitizedAuditLog(Base):
     fingerprint: Mapped[str | None] = mapped_column(String(64))
     details: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class GooglePlayPackageLock(Base):
+    __tablename__ = "google_play_package_locks"
+    __table_args__ = (UniqueConstraint("package_name", "credential_identity_hash", name="uq_google_play_package_credential_lock"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    package_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    credential_identity_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    publishing_job_id: Mapped[str | None] = mapped_column(ForeignKey("publishing_jobs.id"))
+    state: Mapped[str] = mapped_column(String(24), nullable=False, default="held")
+    lease_generation: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
 
