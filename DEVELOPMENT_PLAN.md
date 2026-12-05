@@ -61,7 +61,7 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 - [x] Unified approval center that never converts workflow approval into external authorization; one-click Prepare Release; resource and cost endpoint; orchestration dashboard distinguishing simulated from actual execution.
 - [x] Deterministic mocked end-to-end workflow including restart midway, agent failure and retry, upstream commit change invalidating downstream approvals, export, and proof that simulated artifacts never become publishing records.
 - [x] Backend, frontend, Ruff, production build, and Alembic single-head validation locally.
-- [ ] GitHub Actions validation (actionlint, PostgreSQL concurrency, Docker builds, Compose smoke) on the Phase 9 pull request.
+- [x] GitHub Actions run 47539003477 passed actionlint, backend/Ruff/Docker builds, PostgreSQL concurrency, frontend tests/build, Compose smoke and required checks; Android acceptance skipped.
 - [ ] Live acceptance: real Google authentication and Console session, Publishing API internal track, real Android build/signing, live OpenAI generation and device capture remain unverified.
 
 ## Phase 8 acceptance targets

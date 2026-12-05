@@ -16,7 +16,7 @@ Phase 8 merged into `main` through PR #13 at `6bda81c` (main CI run 47531817811 
 - Local Python 3.13: backend 193 passed, 6 skipped (real Android build gate, Windows symlink privilege, and four PostgreSQL-only tests); Ruff passed; frontend Vitest 13 passed; production build passed; Alembic head `20261205_0012`; Phase 9 tables match their migration.
 - Local browser-agent fixture: complete live-mode worker run in Playwright Chromium (operator-approved install) with request fulfilment from local fixture pages; identity verification, re-approval, redaction masking and resource blocking verified. Not a test of the real Play Console.
 - Dashboard screenshots captured from the real backend and built dashboard: `docs/screenshots/`.
-- Pending: GitHub Actions (Actionlint, PostgreSQL concurrency, Docker builds, Compose smoke) on the Phase 9 pull request.
+- GitHub Actions run 47539003477 on `a7410ba` passed backend tests/Ruff/Docker builds, Actionlint, PostgreSQL migration plus lease and orchestration claim-race tests, frontend tests/build, Compose smoke and required-check aggregation; Android build acceptance was skipped (approved inputs absent). The first branch run (47538016244) failed one parallel-execution test on Linux, which exposed a real engine defect: an executor that lost the claim race for the first ready step idled instead of claiming the next one. Fixed in `a7410ba`; backend failures are now also surfaced as CI annotations.
 
 ## Phase 8 — Play Console browser assistance (merged through PR #13)
 
