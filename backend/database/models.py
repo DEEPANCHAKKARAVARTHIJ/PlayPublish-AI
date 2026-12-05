@@ -1030,6 +1030,8 @@ class BrowserProfile(Base):
     profile_key: Mapped[str] = mapped_column(String(36), nullable=False, unique=True)
     selected_account_label: Mapped[str] = mapped_column(String(100), nullable=False)
     account_identity_hash: Mapped[str | None] = mapped_column(String(64))
+    # "developer_confirmed" (typed by the developer) vs "independently_verified" (observed in-browser).
+    account_identity_source: Mapped[str | None] = mapped_column(String(32))
     created_by: Mapped[str] = mapped_column(String(120), nullable=False)
     state: Mapped[str] = mapped_column(String(24), nullable=False, default="ready")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
@@ -1049,6 +1051,10 @@ class BrowserSession(Base):
     package_name: Mapped[str] = mapped_column(String(255), nullable=False)
     execution_mode: Mapped[str] = mapped_column(String(16), nullable=False)
     account_identity_hash: Mapped[str | None] = mapped_column(String(64))
+    account_identity_source: Mapped[str | None] = mapped_column(String(32))
+    account_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    observed_account_hash: Mapped[str | None] = mapped_column(String(64))
+    observed_account_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     state: Mapped[str] = mapped_column(String(32), nullable=False, default="queued")
     browser_version: Mapped[str | None] = mapped_column(String(80))
     current_origin: Mapped[str | None] = mapped_column(String(255))
@@ -1083,6 +1089,10 @@ class BrowserJob(Base):
     action_plan: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
     workflow_metadata: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     plan_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    # Console developer/app identity pinned at the first verified mutation.
+    console_identity: Mapped[dict | None] = mapped_column(JSON)
+    # Incremented by every manual intervention; approvals must match the current value.
+    authorization_sequence: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     next_action_index: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     state: Mapped[str] = mapped_column(String(32), nullable=False, default="prepared")
     progress: Mapped[str] = mapped_column(String(500), nullable=False, default="Prepared locally")
@@ -1168,8 +1178,10 @@ class BrowserApproval(Base):
     account_identity_hash: Mapped[str | None] = mapped_column(String(64))
     approved_by: Mapped[str] = mapped_column(String(120), nullable=False)
     developer_authorized: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    authorized_sequence: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class ReconciliationRecord(Base):
@@ -1177,11 +1189,12 @@ class ReconciliationRecord(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
     application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
-    manifest_id: Mapped[str] = mapped_column(ForeignKey("release_manifests.id"), nullable=False)
+    manifest_id: Mapped[str | None] = mapped_column(ForeignKey("release_manifests.id"))
     source_job_id: Mapped[str | None] = mapped_column(ForeignKey("publishing_jobs.id"))
     browser_job_id: Mapped[str | None] = mapped_column(ForeignKey("console_browser_jobs.id"))
     package_name: Mapped[str] = mapped_column(String(255), nullable=False)
-    manifest_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    manifest_fingerprint: Mapped[str | None] = mapped_column(String(64))
+    plan_fingerprint: Mapped[str | None] = mapped_column(String(64))
     observed_track: Mapped[str | None] = mapped_column(String(80))
     observed_version_code: Mapped[int | None] = mapped_column(Integer)
     observed_status: Mapped[str] = mapped_column(String(32), nullable=False)
@@ -1214,3 +1227,300 @@ class PlayTestingStatus(Base):
     source_checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     verified_by: Mapped[str | None] = mapped_column(String(120))
     verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+# ---------------------------------------------------------------------------
+# Phase 9 orchestration. These records coordinate existing persistent services;
+# they never replace the analysis, build, listing, asset, compliance, publishing
+# or browser records that hold the actual evidence and approvals.
+# ---------------------------------------------------------------------------
+
+ORCHESTRATION_ACTIVE_RUN_STATES = (
+    "draft",
+    "queued",
+    "running",
+    "waiting_dependencies",
+    "waiting_developer_input",
+    "waiting_approval",
+    "blocked",
+    "unknown_external_outcome",
+)
+_ACTIVE_RUN_SQL = (
+    "state IN ('draft','queued','running','waiting_dependencies',"
+    "'waiting_developer_input','waiting_approval','blocked','unknown_external_outcome')"
+)
+
+
+class OrchestrationDefinition(Base):
+    """Immutable, versioned snapshot of a workflow template's dependency graph."""
+
+    __tablename__ = "orchestration_definitions"
+    __table_args__ = (
+        UniqueConstraint("template_key", "version", name="uq_orchestration_definition_version"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    template_key: Mapped[str] = mapped_column(String(80), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    description: Mapped[str] = mapped_column(String(1000), nullable=False)
+    graph: Mapped[dict] = mapped_column(JSON, nullable=False)
+    fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class OrchestrationRun(Base):
+    __tablename__ = "orchestration_runs"
+    __table_args__ = (
+        UniqueConstraint(
+            "application_id", "idempotency_key", name="uq_orchestration_run_idempotency"
+        ),
+        Index(
+            "uq_orchestration_active_template",
+            "application_id",
+            "template_key",
+            unique=True,
+            sqlite_where=text(_ACTIVE_RUN_SQL),
+            postgresql_where=text(_ACTIVE_RUN_SQL),
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
+    definition_id: Mapped[str] = mapped_column(
+        ForeignKey("orchestration_definitions.id"), nullable=False
+    )
+    template_key: Mapped[str] = mapped_column(String(80), nullable=False)
+    execution_mode: Mapped[str] = mapped_column(String(24), nullable=False)
+    simulated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    state: Mapped[str] = mapped_column(String(32), nullable=False, default="queued")
+    idempotency_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    # Immutable snapshot of the developer's selections; never edited after creation.
+    input_snapshot: Mapped[dict] = mapped_column(JSON, nullable=False)
+    input_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    commit_sha: Mapped[str | None] = mapped_column(String(40))
+    readiness: Mapped[dict | None] = mapped_column(JSON)
+    progress: Mapped[str] = mapped_column(String(500), nullable=False, default="Queued")
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    cancel_requested: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    requested_by: Mapped[str] = mapped_column(String(120), nullable=False)
+    deadline_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
+
+
+class OrchestrationStep(Base):
+    __tablename__ = "orchestration_steps"
+    __table_args__ = (
+        UniqueConstraint("run_id", "step_key", name="uq_orchestration_step_key"),
+        Index("ix_orchestration_steps_state", "state"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    run_id: Mapped[str] = mapped_column(ForeignKey("orchestration_runs.id"), nullable=False)
+    step_key: Mapped[str] = mapped_column(String(80), nullable=False)
+    agent_key: Mapped[str] = mapped_column(String(80), nullable=False)
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    order_index: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    optional: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    state: Mapped[str] = mapped_column(String(32), nullable=False, default="waiting_dependencies")
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    worker_id: Mapped[str | None] = mapped_column(String(36))
+    lease_generation: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    deadline_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    timeout_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=600)
+    input_fingerprint: Mapped[str | None] = mapped_column(String(64))
+    output_summary: Mapped[dict | None] = mapped_column(JSON)
+    output_fingerprint: Mapped[str | None] = mapped_column(String(64))
+    waiting_reason: Mapped[str | None] = mapped_column(String(500))
+    missing_inputs: Mapped[list | None] = mapped_column(JSON)
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    error_message: Mapped[str | None] = mapped_column(String(500))
+    external_kind: Mapped[str | None] = mapped_column(String(40))
+    external_id: Mapped[str | None] = mapped_column(String(64))
+    invalidated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    invalidation_reason: Mapped[str | None] = mapped_column(String(300))
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
+
+
+class OrchestrationStepDependency(Base):
+    __tablename__ = "orchestration_step_dependencies"
+    __table_args__ = (
+        UniqueConstraint("step_id", "depends_on_step_id", name="uq_orchestration_dependency"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    run_id: Mapped[str] = mapped_column(ForeignKey("orchestration_runs.id"), nullable=False)
+    step_id: Mapped[str] = mapped_column(ForeignKey("orchestration_steps.id"), nullable=False)
+    depends_on_step_id: Mapped[str] = mapped_column(
+        ForeignKey("orchestration_steps.id"), nullable=False
+    )
+
+
+class OrchestrationAgentExecution(Base):
+    """One row per agent attempt; retries are additional rows with a higher attempt number."""
+
+    __tablename__ = "orchestration_agent_executions"
+    __table_args__ = (
+        UniqueConstraint("step_id", "attempt_number", name="uq_orchestration_attempt"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    run_id: Mapped[str] = mapped_column(ForeignKey("orchestration_runs.id"), nullable=False)
+    step_id: Mapped[str] = mapped_column(ForeignKey("orchestration_steps.id"), nullable=False)
+    agent_key: Mapped[str] = mapped_column(String(80), nullable=False)
+    attempt_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    worker_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    lease_generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    outcome: Mapped[str] = mapped_column(String(32), nullable=False, default="running")
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    error_message: Mapped[str | None] = mapped_column(String(500))
+    retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    simulated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    duration_ms: Mapped[int | None] = mapped_column(Integer)
+
+
+class OrchestrationArtifactRef(Base):
+    """Exact input/output reference (record id + checksum + commit) for a step."""
+
+    __tablename__ = "orchestration_artifact_refs"
+    __table_args__ = (Index("ix_orchestration_refs_run", "run_id"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    run_id: Mapped[str] = mapped_column(ForeignKey("orchestration_runs.id"), nullable=False)
+    step_id: Mapped[str] = mapped_column(ForeignKey("orchestration_steps.id"), nullable=False)
+    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
+    direction: Mapped[str] = mapped_column(String(8), nullable=False)
+    ref_kind: Mapped[str] = mapped_column(String(40), nullable=False)
+    ref_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    sha256: Mapped[str | None] = mapped_column(String(64))
+    commit_sha: Mapped[str | None] = mapped_column(String(40))
+    simulated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    valid: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    invalidation_reason: Mapped[str | None] = mapped_column(String(300))
+    details: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class OrchestrationApprovalRequest(Base):
+    """Approval-center entry.
+
+    Delegated requests are satisfied only by the existing, independent approval record
+    of the underlying service. A workflow approval never authorizes an external action.
+    """
+
+    __tablename__ = "orchestration_approval_requests"
+    __table_args__ = (
+        UniqueConstraint(
+            "step_id", "approval_kind", "subject_id", name="uq_orchestration_approval_subject"
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    run_id: Mapped[str] = mapped_column(ForeignKey("orchestration_runs.id"), nullable=False)
+    step_id: Mapped[str] = mapped_column(ForeignKey("orchestration_steps.id"), nullable=False)
+    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
+    approval_kind: Mapped[str] = mapped_column(String(40), nullable=False)
+    subject_kind: Mapped[str] = mapped_column(String(40), nullable=False)
+    subject_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    subject_fingerprint: Mapped[str | None] = mapped_column(String(64))
+    delegated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    resolution_path: Mapped[str | None] = mapped_column(String(300))
+    state: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    summary: Mapped[str] = mapped_column(String(500), nullable=False)
+    details: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    requested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    resolved_by: Mapped[str | None] = mapped_column(String(120))
+
+
+class OrchestrationEvent(Base):
+    __tablename__ = "orchestration_events"
+    __table_args__ = (Index("ix_orchestration_events_run", "run_id"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    run_id: Mapped[str] = mapped_column(ForeignKey("orchestration_runs.id"), nullable=False)
+    step_id: Mapped[str | None] = mapped_column(ForeignKey("orchestration_steps.id"))
+    event_type: Mapped[str] = mapped_column(String(60), nullable=False)
+    message: Mapped[str] = mapped_column(String(500), nullable=False)
+    details: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class OrchestrationResourceLock(Base):
+    """Bounded resource slots (build slots, browser sessions, devices, packages)."""
+
+    __tablename__ = "orchestration_resource_locks"
+
+    resource_key: Mapped[str] = mapped_column(String(200), primary_key=True)
+    resource_kind: Mapped[str] = mapped_column(String(40), nullable=False)
+    owner_run_id: Mapped[str | None] = mapped_column(String(36))
+    owner_step_id: Mapped[str | None] = mapped_column(String(36))
+    state: Mapped[str] = mapped_column(String(16), nullable=False, default="released")
+    lease_generation: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
+
+
+class OrchestrationCostReservation(Base):
+    """Workflow-level cost authorization for one specific paid operation.
+
+    Budget reservation and settlement stay in the shared AI budget service
+    (ai_usage_months / ai_generation_jobs); this row records which estimate the
+    developer authorized and links to the generation that consumed it.
+    """
+
+    __tablename__ = "orchestration_cost_reservations"
+    __table_args__ = (
+        UniqueConstraint("step_id", "operation_key", name="uq_orchestration_cost_operation"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    run_id: Mapped[str] = mapped_column(ForeignKey("orchestration_runs.id"), nullable=False)
+    step_id: Mapped[str] = mapped_column(ForeignKey("orchestration_steps.id"), nullable=False)
+    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
+    operation_key: Mapped[str] = mapped_column(String(80), nullable=False)
+    provider: Mapped[str] = mapped_column(String(40), nullable=False)
+    model: Mapped[str] = mapped_column(String(100), nullable=False)
+    estimated_usd: Mapped[float] = mapped_column(nullable=False, default=0.0)
+    reported_usd: Mapped[float | None] = mapped_column()
+    cost_is_estimate: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    state: Mapped[str] = mapped_column(String(16), nullable=False, default="requested")
+    ai_generation_job_id: Mapped[str | None] = mapped_column(String(36))
+    authorized_by: Mapped[str | None] = mapped_column(String(120))
+    authorized_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class OrchestrationCheckpoint(Base):
+    __tablename__ = "orchestration_checkpoints"
+    __table_args__ = (
+        UniqueConstraint("step_id", "sequence", name="uq_orchestration_checkpoint_sequence"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    run_id: Mapped[str] = mapped_column(ForeignKey("orchestration_runs.id"), nullable=False)
+    step_id: Mapped[str] = mapped_column(ForeignKey("orchestration_steps.id"), nullable=False)
+    sequence: Mapped[int] = mapped_column(Integer, nullable=False)
+    label: Mapped[str] = mapped_column(String(120), nullable=False)
+    state_snapshot: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)

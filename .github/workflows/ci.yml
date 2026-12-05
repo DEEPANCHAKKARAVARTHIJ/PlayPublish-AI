@@ -30,7 +30,13 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: python -m pip install -e ".[dev]"
-      - run: python -m pytest
+      - name: Run backend tests (failures are surfaced as annotations)
+        run: |
+          set +e
+          python -m pytest -rfE --tb=short 2>&1 | tee pytest-output.txt
+          status=${PIPESTATUS[0]}
+          grep -E "^(FAILED|ERROR) " pytest-output.txt | cut -c1-900 | sed 's/^/::error title=pytest::/'
+          exit "$status"
       - run: python -m ruff check backend alembic artifact-validator
       - run: docker build -f backend/Dockerfile -t playpublish-api:ci .
       - run: docker build -f frontend/Dockerfile -t playpublish-dashboard:ci frontend
@@ -54,7 +60,8 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: python -m pip install -e ".[dev]"
-      - run: python -m pytest backend/tests/test_postgres_integration.py
+      # Migration integration first, then lease and orchestration claim races on PostgreSQL.
+      - run: python -m pytest backend/tests/test_postgres_integration.py backend/tests/test_console_safety.py backend/tests/test_orchestration.py -k postgres
         env:
           TEST_POSTGRES_URL: postgresql+psycopg://playpublish:playpublish-test@localhost:5432/playpublish_test
   compose-smoke:

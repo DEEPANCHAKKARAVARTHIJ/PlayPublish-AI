@@ -27,7 +27,10 @@ def process_queued_capture(factory: sessionmaker, worker_id: str | None = None) 
         row = db.scalar(select(CaptureJob).where(CaptureJob.status == "queued").order_by(CaptureJob.created_at).limit(1))
         if row is None:
             return False
-        if row.deadline_at and row.deadline_at <= now:
+        deadline = row.deadline_at
+        if deadline is not None and deadline.tzinfo is None:
+            deadline = deadline.replace(tzinfo=UTC)  # SQLite returns naive UTC values
+        if deadline and deadline <= now:
             row.status, row.error_code = "failed", "capture_deadline_exceeded"
             db.commit()
             return True
@@ -96,8 +99,11 @@ class CaptureWorker:
 
     def _run(self) -> None:
         while not self.stopped.is_set():
-            if not process_queued_capture(self.factory, self.worker_id):
-                self.stopped.wait(0.5)
+            try:
+                if not process_queued_capture(self.factory, self.worker_id):
+                    self.stopped.wait(0.5)
+            except Exception:  # noqa: BLE001 - a transient database error must not kill the worker
+                self.stopped.wait(1)
 
     def stop(self) -> None:
         self.stopped.set()

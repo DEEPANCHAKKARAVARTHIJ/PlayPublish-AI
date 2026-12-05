@@ -348,8 +348,11 @@ class PublishingWorker:
 
     def _run(self) -> None:
         while not self.stopped.is_set():
-            if not process_queued_job(self.factory, self.worker_id):
-                self.stopped.wait(0.5)
+            try:
+                if not process_queued_job(self.factory, self.worker_id):
+                    self.stopped.wait(0.5)
+            except Exception:  # noqa: BLE001 - a transient database error must not kill the worker
+                self.stopped.wait(1)
 
     def stop(self) -> None:
         self.stopped.set()

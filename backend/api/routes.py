@@ -1843,9 +1843,23 @@ def _ensure_game_profile(db: Session, application: Application) -> GameProfile:
             "compose": "compose", "min_sdk": "min_sdk", "target_sdk": "target_sdk",
             "permissions": "permissions", "dependencies": "dependencies",
         }
+        # The analyzer nests scalar facts under "summary" and reports permissions and
+        # dependencies as top-level lists; older records stored flat fact dictionaries.
+        nested = report.summary.get("summary")
+        fields = {**report.summary, **(nested if isinstance(nested, dict) else {})}
+        for list_key, label in (("permissions", "permission"), ("dependencies", "category")):
+            items = report.summary.get(list_key)
+            if isinstance(items, list):
+                names = sorted({str(item.get(label)) for item in items if isinstance(item, dict) and item.get(label)})
+                fields[list_key] = {
+                    "value": ", ".join(names) if names else "none detected",
+                    "verification_status": "verified" if names else "inferred",
+                    "evidence": f"{len(items)} statically detected {list_key}",
+                    "source_file": "static analysis",
+                }
         for source_key, dest_key in aliases.items():
-            value = report.summary.get(source_key)
-            if not value:
+            value = fields.get(source_key)
+            if not isinstance(value, dict) or not value:
                 continue
             raw = value.get("value")
             verify = value.get("verification_status", "unknown")

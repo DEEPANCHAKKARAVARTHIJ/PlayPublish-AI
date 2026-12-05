@@ -44,13 +44,20 @@ from backend.database.models import (
     GooglePlayConnection,
     GooglePlayPackageLock,
     ManualInterventionRequest,
-    PlayConsolePackageLease,
     ReconciliationRecord,
     ReleaseManifest,
     SanitizedAuditLog,
     StoreListingApproval,
     StoreListingVersion,
     utc_now,
+)
+from backend.package_leases import (
+    MUTATING_BROWSER_ACTIONS,
+    acquire_package_lease,
+    browser_job_has_uncertain_mutation,
+    current_lease,
+    release_blocked_lease_after_reconciliation,
+    set_owned_lease_state,
 )
 from backend.publishing import (
     _fresh_manifest,
@@ -90,6 +97,77 @@ SENSITIVE_LABEL = re.compile(
 EMAIL_PATTERN = re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.IGNORECASE)
 PHONE_PATTERN = re.compile(r"(?<!\w)(?:\+?\d[\d ()-]{7,}\d)(?!\w)")
 PROFILE_EMAIL_PATTERN = re.compile(r"^[^\s@]{1,128}@[^\s@.]{1,128}(?:\.[^\s@.]{2,63})+$")
+# Paths that can expose credentials, MFA challenges or OAuth state; never captured.
+SENSITIVE_PATH = re.compile(
+    r"signin|signup|challenge|recovery|password|oauth|servicelogin|accountchooser|"
+    r"\b2fa\b|totp|consent|/v3/signin|speedbump",
+    re.IGNORECASE,
+)
+DEVELOPER_PATH = re.compile(r"/developers/(\d{1,30})(?:/|$)")
+APP_PATH = re.compile(r"/app/(\d{1,30})(?:/|$)")
+IDENTITY_DEVELOPER = "developer_confirmed"
+IDENTITY_VERIFIED = "independently_verified"
+IDENTITY_MISMATCH = "observed_mismatch"
+# Top-level navigation stays on these origins. Subresources may additionally load from
+# Google static/user-content hosts that Play Console and Google sign-in depend on.
+NAVIGATION_HOSTS = frozenset({"play.google.com", "accounts.google.com"})
+
+
+class BrowserGateError(RuntimeError):
+    """A per-action safety recheck failed; the code is persisted, never page text."""
+
+
+class EvidenceWithheld(RuntimeError):
+    """Evidence capture refused or could not be redacted safely (fail closed)."""
+
+
+def _identity_status(identity_hash: str | None, source: str | None) -> str:
+    if not identity_hash:
+        return "unverified"
+    if source == IDENTITY_MISMATCH:
+        return IDENTITY_MISMATCH
+    return IDENTITY_VERIFIED if source == IDENTITY_VERIFIED else IDENTITY_DEVELOPER
+
+
+def _email_hash(email: str) -> str:
+    return hashlib.sha256(email.strip().casefold().encode()).hexdigest()
+
+
+def _allowed_resource_host(host: str) -> bool:
+    host = host.casefold().rstrip(".")
+    if host in NAVIGATION_HOSTS or host in settings.console_browser_resource_hosts:
+        return True
+    return any(
+        host.endswith(suffix) and host != suffix.lstrip(".")
+        for suffix in settings.console_browser_resource_host_suffixes
+    )
+
+
+def route_decision(url: str, *, navigation: bool, main_frame: bool) -> str:
+    """Return "allow" or a short block reason. Pure function so it is unit-testable.
+
+    The agent never modifies headers, injects scripts, masks automation, or solves
+    challenges; Google's own sign-in and abuse protections load unmodified.
+    """
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        return "invalid_url"
+    if parsed.scheme in {"data", "blob", "about"}:
+        return "allow"
+    if parsed.scheme != "https" or port not in (None, 443) or parsed.username or parsed.password:
+        return "insecure_or_credentialed_url"
+    host = (parsed.hostname or "").casefold()
+    if navigation and main_frame:
+        if host == "play.google.com" and (
+            parsed.path == "/console" or parsed.path.startswith("/console/")
+        ):
+            return "allow"
+        if host == "accounts.google.com":
+            return "allow"
+        return "top_level_navigation_blocked"
+    return "allow" if _allowed_resource_host(host) else "resource_host_not_allowlisted"
 
 
 class ProfileRequest(BaseModel):
@@ -172,7 +250,10 @@ class TestingStatusRequest(BaseModel):
 class BrowserReconciliationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     package_name: str = Field(min_length=3, max_length=255)
-    manifest_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    # Manifest-bound workflows must cite the manifest fingerprint; other workflows
+    # (application registration, compliance) cite the approved plan fingerprint.
+    manifest_fingerprint: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    plan_fingerprint: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     observed_status: str = Field(pattern="^(manifest_matches|no_change_confirmed|unresolved)$")
     evidence_note: str = Field(min_length=20, max_length=2000)
     evidence_ids: list[str] = Field(default_factory=list, max_length=10)
@@ -202,6 +283,9 @@ def _profile_json(row: BrowserProfile) -> dict:
         "name": row.name,
         "selected_account_label": row.selected_account_label,
         "account_verified": bool(row.account_identity_hash),
+        "account_identity_status": _identity_status(
+            row.account_identity_hash, row.account_identity_source
+        ),
         "state": row.state,
         "created_at": _iso(row.created_at),
     }
@@ -217,6 +301,10 @@ def _session_json(row: BrowserSession) -> dict:
         "current_origin": row.current_origin,
         "browser_available": bool(row.browser_version),
         "account_verified": bool(row.account_identity_hash),
+        "account_identity_status": _identity_status(
+            row.account_identity_hash, row.account_identity_source
+        ),
+        "account_independently_verified": row.account_identity_source == IDENTITY_VERIFIED,
         "last_health_check_at": _iso(row.last_health_check_at),
         "last_error_code": row.last_error_code,
         "deadline_at": _iso(row.deadline_at),
@@ -237,6 +325,8 @@ def _job_json(row: BrowserJob) -> dict:
         "error_code": row.error_code,
         "next_action_index": row.next_action_index,
         "plan_fingerprint": row.plan_fingerprint,
+        "authorization_sequence": row.authorization_sequence,
+        "console_identity": row.console_identity,
         "deadline_at": _iso(row.deadline_at),
         "created_at": _iso(row.created_at),
     }
@@ -399,7 +489,9 @@ def _validate_evidence_sources(
                     status_code=409,
                     detail="Application registration field differs from the reviewable setup preview",
                 )
-            if action["action"] == "select_option" and action["option"] not in fields.values():
+            if action["action"] == "select_option" and action["option"].casefold() not in {
+                str(value).casefold() for value in fields.values()
+            }:
                 raise HTTPException(
                     status_code=409,
                     detail="App type and free/paid selection must match the approved setup preview",
@@ -550,9 +642,20 @@ def browser_readiness() -> dict:
 class PlaywrightRuntime:
     """Visible persistent profile owner. The profile directory may contain auth state and is never exported."""
 
+    headless = False
+
     def __init__(self):
         self._lock = threading.RLock()
         self._handles: dict[str, tuple[object, object, object]] = {}
+        self.blocked_requests: dict[str, int] = {}
+
+    def _launch(self, playwright, directory: Path):
+        return playwright.chromium.launch_persistent_context(
+            user_data_dir=str(directory),
+            headless=self.headless,
+            accept_downloads=False,
+            timeout=settings.console_browser_timeout_seconds * 1000,
+        )
 
     def open(self, session: BrowserSession, profile: BrowserProfile) -> tuple[str, str]:
         if not browser_readiness()["visible_browser_available"]:
@@ -571,15 +674,11 @@ class PlaywrightRuntime:
         playwright = sync_playwright().start()
         context = None
         try:
-            context = playwright.chromium.launch_persistent_context(
-                user_data_dir=str(directory),
-                headless=False,
-                accept_downloads=False,
-                timeout=settings.console_browser_timeout_seconds * 1000,
-            )
+            context = self._launch(playwright, directory)
+            context.route("**/*", self._route_request)
+            context.on("page", self._guard_new_page)
             page = context.pages[0] if context.pages else context.new_page()
             page.set_default_timeout(min(settings.console_browser_timeout_seconds, 30) * 1000)
-            context.route("**/*", self._route_request)
             page.goto(
                 PLAY_ORIGIN + "/console",
                 wait_until="domcontentloaded",
@@ -595,12 +694,33 @@ class PlaywrightRuntime:
             raise
 
     @staticmethod
-    def _route_request(route) -> None:
+    def _guard_new_page(page) -> None:
+        # Pop-ups inherit the context route; any non-approved top-level page is closed.
+        try:
+            if page.url not in {"", "about:blank"} and not _safe_runtime_url(page.url):
+                page.close()
+        except Exception:  # noqa: BLE001, S110 - closing an unapproved pop-up is best effort
+            pass
+
+    def _route_request(self, route) -> None:
         request = route.request
-        host = (urlsplit(request.url).hostname or "").casefold()
-        if host not in {"play.google.com", "accounts.google.com"}:
-            route.abort()
+        try:
+            navigation = request.is_navigation_request()
+            main_frame = navigation and request.frame == request.frame.page.main_frame
+        except Exception:  # noqa: BLE001 - unknown frames are treated as top-level navigation
+            navigation, main_frame = True, True
+        decision = route_decision(request.url, navigation=navigation, main_frame=main_frame)
+        if decision != "allow":
+            host = (urlsplit(request.url).hostname or "invalid")[:120]
+            with self._lock:
+                key = f"{decision}:{host}"
+                self.blocked_requests[key] = self.blocked_requests.get(key, 0) + 1
+            route.abort("blockedbyclient")
             return
+        self._continue(route)
+
+    def _continue(self, route) -> None:
+        """Forward an approved request unchanged (no header, cookie or script injection)."""
         route.continue_()
 
     def handle(self, session_id: str):
@@ -624,59 +744,284 @@ class PlaywrightRuntime:
             self.close(session_id)
 
 
-def _capture_redacted(page, session: BrowserSession, job_id: str | None) -> tuple[dict, str, str]:
+MASK_SELECTORS = (
+    "input",
+    "textarea",
+    "select",
+    '[contenteditable="true"]',
+    "[data-sensitive='true']",
+    "[aria-label*='Google Account']",
+    "img[src*='googleusercontent']",
+)
+MAX_MASK_BOXES = 300
+
+
+def sensitive_page_reason(url: str) -> str | None:
+    """Return why a page must never be captured, or None when capture may proceed."""
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return "invalid_url"
+    host = (parsed.hostname or "").casefold()
+    if host != "play.google.com":
+        return "authentication_or_non_console_page"
+    if not (parsed.path == "/console" or parsed.path.startswith("/console/")):
+        return "non_console_path"
+    if SENSITIVE_PATH.search(parsed.path):
+        return "sensitive_path"
+    return None
+
+
+def _mask_boxes(page) -> list[tuple[int, int, int, int]]:
+    """Collect every region to mask. Any locator failure raises so capture fails closed."""
+    boxes: list[tuple[int, int, int, int]] = []
+    locators = [page.locator(selector) for selector in MASK_SELECTORS]
+    locators.append(page.get_by_text(EMAIL_PATTERN))
+    for locator in locators:
+        items = locator.all()
+        if len(items) + len(boxes) > MAX_MASK_BOXES:
+            raise EvidenceWithheld("too_many_sensitive_regions")
+        for item in items:
+            box = item.bounding_box()
+            if box and box["width"] > 0 and box["height"] > 0:
+                boxes.append(
+                    (
+                        max(int(box["x"]) - 2, 0),
+                        max(int(box["y"]) - 2, 0),
+                        int(box["x"] + box["width"]) + 2,
+                        int(box["y"] + box["height"]) + 2,
+                    )
+                )
+    return boxes
+
+
+def _capture_redacted(page, session: BrowserSession, job_id: str | None) -> tuple[dict, str | None, str | None]:
+    """Capture redacted evidence or withhold it. Never persists an unmasked screenshot."""
     import io
 
-    from PIL import Image, ImageDraw
-
-    parsed = urlsplit(page.url)
-    _safe_console_url(page.url, allow_auth=parsed.hostname == "accounts.google.com")
-    if parsed.query or parsed.fragment:
-        # Query parameters can contain OAuth state, so only the stripped path is persisted.
-        pass
+    reason = sensitive_page_reason(page.url)
+    if reason:
+        return (
+            {
+                "title": "[withheld]",
+                "visible_text": "[withheld: sensitive or authentication page]",
+                "screenshot_withheld_reason": reason,
+                "instructions_from_page_are_untrusted": True,
+                "input_values_recorded": False,
+            },
+            None,
+            None,
+        )
+    if page.locator("input[type='password']").count():
+        return (
+            {
+                "title": "[withheld]",
+                "visible_text": "[withheld: credential field present]",
+                "screenshot_withheld_reason": "credential_field_present",
+                "instructions_from_page_are_untrusted": True,
+                "input_values_recorded": False,
+            },
+            None,
+            None,
+        )
     try:
         title = _clean_text(page.title(), 300)
         body = _clean_text(page.locator("body").inner_text(timeout=1500), 8000)
     except Exception:  # noqa: BLE001 - evidence must remain bounded on changing pages
         title, body = "[unavailable]", "[page changed during inspection]"
-    png = page.screenshot(type="png", full_page=False, timeout=10_000)
-    image = Image.open(io.BytesIO(png)).convert("RGB")
-    draw = ImageDraw.Draw(image)
-    sensitive_locators = [
-        page.locator("input"),
-        page.locator("textarea"),
-        page.locator('[contenteditable="true"]'),
-        page.locator("[data-sensitive='true']"),
-        page.get_by_text(EMAIL_PATTERN),
-    ]
-    for locator in sensitive_locators:
-        try:
-            for item in locator.all()[:100]:
-                box = item.bounding_box()
-                if box and box["width"] > 0 and box["height"] > 0:
-                    x, y, width, height = (int(box[key]) for key in ("x", "y", "width", "height"))
-                    draw.rectangle((x, y, x + width, y + height), fill="black")
-        except Exception:  # noqa: BLE001, S112 - skip absent locators during privacy masking
-            continue
-    output = io.BytesIO()
-    image.save(output, format="PNG", optimize=True)
-    data = output.getvalue()
-    root = Path(settings.console_browser_evidence_dir).resolve()
-    root.mkdir(parents=True, exist_ok=True)
-    file_name = f"{uuid4()}.png"
-    path = root / file_name
-    path.write_bytes(data)
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
     snapshot = {
         "title": title,
         "visible_text": body,
         "instructions_from_page_are_untrusted": True,
         "input_values_recorded": False,
     }
+    url_before = page.url
+    try:
+        from PIL import Image, ImageDraw
+
+        boxes_before = _mask_boxes(page)
+        png = page.screenshot(type="png", full_page=False, timeout=10_000, animations="disabled")
+        boxes_after = _mask_boxes(page)
+        if page.url != url_before or boxes_after != boxes_before:
+            raise EvidenceWithheld("page_changed_during_capture")
+        image = Image.open(io.BytesIO(png)).convert("RGB")
+        draw = ImageDraw.Draw(image)
+        for x0, y0, x1, y1 in boxes_before:
+            draw.rectangle((x0, y0, x1, y1), fill="black")
+        output = io.BytesIO()
+        image.save(output, format="PNG", optimize=True)
+        data = output.getvalue()
+    except Exception as exc:  # noqa: BLE001 - any masking uncertainty withholds the image
+        snapshot["screenshot_withheld_reason"] = (
+            str(exc) if isinstance(exc, EvidenceWithheld) else "redaction_failed"
+        )
+        return snapshot, None, None
+    root = Path(settings.console_browser_evidence_dir).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    file_name = f"{uuid4()}.png"
+    path = root / file_name
+    with path.open("xb") as handle:
+        handle.write(data)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    snapshot["masked_regions"] = len(boxes_before)
     return snapshot, file_name, hashlib.sha256(data).hexdigest()
+
+
+def _observe_account_email(page) -> str | None:
+    """Read the signed-in account from Google's account control; never from typed input."""
+    try:
+        controls = page.locator("[aria-label*='Google Account']").all()[:5]
+        for control in controls:
+            label = control.get_attribute("aria-label") or ""
+            match = EMAIL_PATTERN.search(label)
+            if match:
+                return match.group(0)
+    except Exception:  # noqa: BLE001 - absence of an observable identity is handled by callers
+        return None
+    return None
+
+
+def verify_console_identity(page, job: BrowserJob, session: BrowserSession) -> dict:
+    """Verify the live page belongs to the approved account, developer and package.
+
+    Raises BrowserGateError on any mismatch or when identity cannot be observed.
+    Returns the identity observed, which callers pin on the job.
+    """
+    if not _safe_runtime_url(page.url):
+        raise BrowserGateError("unexpected_origin")
+    parsed = urlsplit(page.url)
+    if parsed.hostname != "play.google.com" or not parsed.path.startswith("/console"):
+        raise BrowserGateError("mutation_outside_console")
+    email = _observe_account_email(page)
+    if not email:
+        raise BrowserGateError("account_identity_unobservable")
+    if not job.account_identity_hash or _email_hash(email) != job.account_identity_hash:
+        raise BrowserGateError("account_identity_mismatch")
+    developer = DEVELOPER_PATH.search(parsed.path)
+    app_match = APP_PATH.search(parsed.path)
+    observed = {
+        "developer_id": developer.group(1) if developer else None,
+        "app_id": app_match.group(1) if app_match else None,
+        "package_name": None,
+    }
+    if not observed["developer_id"]:
+        raise BrowserGateError("developer_identity_unobservable")
+    if job.workflow_type == "application_registration":
+        if observed["app_id"]:
+            raise BrowserGateError("registration_page_bound_to_existing_app")
+    else:
+        if not observed["app_id"]:
+            raise BrowserGateError("application_identity_unobservable")
+        package_marker = page.get_by_text(job.package_name, exact=True)
+        if package_marker.count() < 1:
+            raise BrowserGateError("package_identity_mismatch")
+        observed["package_name"] = job.package_name
+    pinned = job.console_identity or {}
+    for key in ("developer_id", "app_id"):
+        if pinned.get(key) and observed[key] != pinned[key]:
+            raise BrowserGateError("console_identity_changed")
+    return observed
+
+
+PAUSED_JOB_STATES = ("awaiting_confirmation", "awaiting_manual_intervention", "awaiting_reapproval")
+
+
+def _aware(value: datetime | None) -> datetime | None:
+    if value is not None and value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value
+
+
+def apply_observed_identity(db: Session, session: BrowserSession) -> None:
+    """Upgrade or downgrade identity strength from an in-browser observation."""
+    profile = db.get(BrowserProfile, session.profile_id)
+    if not session.account_identity_hash:
+        return
+    if session.observed_account_hash == session.account_identity_hash:
+        session.account_identity_source = IDENTITY_VERIFIED
+        if profile and profile.account_identity_hash == session.account_identity_hash:
+            profile.account_identity_source = IDENTITY_VERIFIED
+    elif session.observed_account_hash:
+        # The visible browser is signed in to a different account than the developer confirmed.
+        session.account_identity_source = IDENTITY_MISMATCH
+        session.last_error_code = "account_identity_mismatch"
+    elif session.account_identity_source == IDENTITY_VERIFIED:
+        session.account_identity_source = IDENTITY_DEVELOPER
+
+
+def preflight_browser_action(
+    db: Session, job: BrowserJob, session: BrowserSession, *, action: dict | None = None
+) -> None:
+    """Recheck every live gate immediately before an action. Raises BrowserGateError."""
+    now = utc_now()
+    if not settings.console_browser_live_enabled:
+        raise BrowserGateError("browser_live_mode_disabled")
+    if job.execution_mode != "live" or session.execution_mode != "live":
+        raise BrowserGateError("browser_mode_mismatch")
+    if session.state != "active" or session.cancel_requested:
+        raise BrowserGateError("browser_session_not_active")
+    if _aware(session.deadline_at) <= now:
+        raise BrowserGateError("browser_session_deadline_exceeded")
+    if _aware(job.deadline_at) <= now:
+        raise BrowserGateError("browser_deadline_exceeded")
+    if not job.account_identity_hash or session.account_identity_hash != job.account_identity_hash:
+        raise BrowserGateError("browser_account_changed")
+    if session.account_identity_source == IDENTITY_MISMATCH:
+        raise BrowserGateError("account_identity_mismatch")
+    approval = db.scalar(
+        select(BrowserApproval).where(
+            BrowserApproval.job_id == job.id,
+            BrowserApproval.plan_fingerprint == job.plan_fingerprint,
+        )
+    )
+    if (
+        not approval
+        or not approval.developer_authorized
+        or _aware(approval.expires_at) <= now
+        or approval.authorized_sequence != job.authorization_sequence
+        or approval.account_identity_hash != job.account_identity_hash
+        or approval.execution_mode != job.execution_mode
+        or approval.package_name != job.package_name
+    ):
+        raise BrowserGateError("browser_approval_expired")
+    if job.manifest_id:
+        manifest = db.get(ReleaseManifest, job.manifest_id)
+        if not manifest:
+            raise BrowserGateError("release_manifest_missing")
+        try:
+            _fresh_manifest(db, manifest, "live")
+        except HTTPException as exc:
+            raise BrowserGateError("release_manifest_stale") from exc
+    if job.compliance_report_id:
+        report = db.get(ComplianceReport, job.compliance_report_id)
+        compliance_approval = db.scalar(
+            select(ComplianceApproval).where(
+                ComplianceApproval.report_id == job.compliance_report_id
+            )
+        )
+        if (
+            not report
+            or not compliance_approval
+            or compliance_approval.evidence_fingerprint != _current_report_fingerprint(db, report)
+        ):
+            raise BrowserGateError("compliance_approval_stale")
+    if any(item["action"] in MUTATING_BROWSER_ACTIONS for item in job.action_plan):
+        lease = current_lease(db, job.package_name)
+        if (
+            not lease
+            or lease.owner_kind != "browser"
+            or lease.owner_id != job.id
+            or lease.state != "held"
+        ):
+            raise BrowserGateError("package_lease_not_held")
+    if action and action["action"] == "navigate":
+        try:
+            _safe_console_url(action["url"])
+        except HTTPException as exc:
+            raise BrowserGateError("navigation_not_allowed") from exc
 
 
 class ConsoleBrowserWorker:
@@ -700,27 +1045,14 @@ class ConsoleBrowserWorker:
                     "browser_restart_requires_reauth",
                 )
                 session.worker_id, session.lease_generation = None, session.lease_generation + 1
+                # A restarted browser must have its account observed again.
+                if session.account_identity_source == IDENTITY_VERIFIED:
+                    session.account_identity_source = IDENTITY_DEVELOPER
             for job in db.scalars(select(BrowserJob).where(BrowserJob.state == "running")):
-                job.state, job.error_code = "unknown", "browser_restart_outcome_unknown"
-                job.progress, job.worker_id, job.lease_generation = (
+                self._mark_job_unknown(
+                    db, job, "browser_restart_outcome_unknown",
                     "Browser stopped during execution; review Console before continuing",
-                    None,
-                    job.lease_generation + 1,
                 )
-                for attempt in db.scalars(
-                    select(BrowserActionAttempt).where(
-                        BrowserActionAttempt.job_id == job.id,
-                        BrowserActionAttempt.state == "running",
-                    )
-                ):
-                    attempt.state, attempt.summary, attempt.completed_at = (
-                        "unknown",
-                        "Outcome requires manual review",
-                        utc_now(),
-                    )
-                lease = db.get(PlayConsolePackageLease, job.package_name)
-                if lease and lease.owner_kind == "browser" and lease.owner_id == job.id:
-                    lease.state = "blocked"
             db.commit()
         self._thread = threading.Thread(
             target=self._run, name="console-browser-worker", daemon=True
@@ -740,6 +1072,32 @@ class ConsoleBrowserWorker:
             or self._expire_sessions()
             or self._start_queued_session()
             or self._process_queued_job()
+            or self._observe_sessions()
+        )
+
+    @staticmethod
+    def _mark_job_unknown(db: Session, job: BrowserJob, code: str, progress: str) -> None:
+        """Running-state recovery: outcome unknown, lease blocked if any mutation may have run."""
+        now = utc_now()
+        for attempt in db.scalars(
+            select(BrowserActionAttempt).where(
+                BrowserActionAttempt.job_id == job.id,
+                BrowserActionAttempt.state == "running",
+            )
+        ):
+            attempt.state, attempt.summary, attempt.completed_at = (
+                "unknown",
+                "Outcome requires manual review",
+                now,
+            )
+        db.flush()
+        uncertain = browser_job_has_uncertain_mutation(db, job.id)
+        job.state = "unknown" if uncertain else "failed"
+        job.error_code, job.progress = code, progress
+        job.worker_id, job.lease_expires_at = None, None
+        job.lease_generation += 1
+        set_owned_lease_state(
+            db, job.package_name, "browser", job.id, "blocked" if uncertain else "released"
         )
 
     def _recover_stale_jobs(self) -> bool:
@@ -753,24 +1111,23 @@ class ConsoleBrowserWorker:
                     )
                 )
             )
-            if not jobs:
+            paused = list(
+                db.scalars(
+                    select(BrowserJob).where(
+                        BrowserJob.state.in_(PAUSED_JOB_STATES),
+                        BrowserJob.deadline_at < now,
+                    )
+                )
+            )
+            if not jobs and not paused:
                 return False
             for job in jobs:
-                job.state, job.error_code = "unknown", "browser_worker_lease_expired"
-                job.progress = "Browser worker lease expired; inspect Play Console before retrying"
-                job.worker_id, job.lease_expires_at = None, None
-                for attempt in db.scalars(
-                    select(BrowserActionAttempt).where(
-                        BrowserActionAttempt.job_id == job.id,
-                        BrowserActionAttempt.state == "running",
-                    )
-                ):
-                    attempt.state = "unknown"
-                    attempt.summary = "Outcome requires manual review"
-                    attempt.completed_at = now
-                lease = db.get(PlayConsolePackageLease, job.package_name)
-                if lease and lease.owner_kind == "browser" and lease.owner_id == job.id:
-                    lease.state = "blocked"
+                self._mark_job_unknown(
+                    db, job, "browser_worker_lease_expired",
+                    "Browser worker lease expired; inspect Play Console before retrying",
+                )
+            for job in paused:
+                self._finish_gate_failure(db, job, "browser_deadline_exceeded")
             db.commit()
             return True
 
@@ -802,13 +1159,49 @@ class ConsoleBrowserWorker:
             if not row:
                 return False
             session_id = row.id
-        self.runtime.close(session_id)
-        with self.factory() as db:
-            row = db.get(BrowserSession, session_id)
-            if row and row.state == "close_requested":
-                row.state, row.closed_at, row.worker_id = "closed", utc_now(), None
-                db.commit()
+        try:
+            self.runtime.close(session_id)
+        finally:
+            with self.factory() as db:
+                row = db.get(BrowserSession, session_id)
+                if row and row.state == "close_requested":
+                    row.state, row.closed_at, row.worker_id = "closed", utc_now(), None
+                    db.commit()
         return True
+
+    def _observe_sessions(self) -> bool:
+        """Independently observe the signed-in account in the worker thread (Playwright affinity)."""
+        now = utc_now()
+        changed = False
+        with self.factory() as db:
+            rows = list(
+                db.scalars(
+                    select(BrowserSession).where(
+                        BrowserSession.execution_mode == "live",
+                        BrowserSession.state == "active",
+                    )
+                )
+            )
+            for row in rows:
+                last = row.observed_account_at
+                if last and last.tzinfo is None:
+                    last = last.replace(tzinfo=UTC)
+                if last and now - last < timedelta(seconds=10):
+                    continue
+                handle = self.runtime.handle(row.id)
+                if not handle:
+                    continue
+                page = handle[2]
+                if urlsplit(page.url).hostname != "play.google.com":
+                    continue
+                email = _observe_account_email(page)
+                row.observed_account_at = now
+                row.observed_account_hash = _email_hash(email) if email else None
+                apply_observed_identity(db, row)
+                changed = True
+            if changed:
+                db.commit()
+        return False
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -839,6 +1232,7 @@ class ConsoleBrowserWorker:
                 return False
             db.commit()
             session_id, profile_id = row.id, row.profile_id
+        opened = False
         try:
             with self.factory() as db:
                 session, profile = (
@@ -848,28 +1242,37 @@ class ConsoleBrowserWorker:
                 if not session or not profile:
                     return True
                 browser_version, current_url = self.runtime.open(session, profile)
+                opened = True
                 current_origin, _path = _safe_console_url(current_url, allow_auth=True)
                 session = db.get(BrowserSession, session_id)
-                if session and session.lease_generation == generation:
-                    session.browser_version, session.current_origin = (
-                        browser_version,
-                        current_origin,
-                    )
-                    session.state = (
-                        "manual_auth_required" if current_origin == AUTH_ORIGIN else "active"
-                    )
-                    session.last_health_check_at = utc_now()
-                    if current_origin == AUTH_ORIGIN:
-                        db.add(
-                            ManualInterventionRequest(
-                                application_id=session.application_id,
-                                session_id=session.id,
-                                intervention_type="authentication",
-                                message="Sign in manually in the visible Google window. Do not share passwords, MFA codes, or recovery codes with PlayPublish AI.",
-                            )
+                if not session or session.lease_generation != generation:
+                    # Superseded while opening: never leave an orphaned signed-in window.
+                    self.runtime.close(session_id)
+                    return True
+                session.browser_version, session.current_origin = (
+                    browser_version,
+                    current_origin,
+                )
+                session.state = (
+                    "manual_auth_required" if current_origin == AUTH_ORIGIN else "active"
+                )
+                session.last_health_check_at = utc_now()
+                if current_origin == AUTH_ORIGIN:
+                    db.add(
+                        ManualInterventionRequest(
+                            application_id=session.application_id,
+                            session_id=session.id,
+                            intervention_type="authentication",
+                            message="Sign in manually in the visible Google window. Do not share passwords, MFA codes, or recovery codes with PlayPublish AI.",
                         )
+                    )
                 db.commit()
         except Exception as exc:  # noqa: BLE001 - no browser runtime detail may leak paths or profile data
+            if opened:
+                try:
+                    self.runtime.close(session_id)
+                except Exception:  # noqa: BLE001, S110 - failure is persisted below
+                    pass
             with self.factory() as db:
                 session = db.get(BrowserSession, session_id)
                 if session and session.lease_generation == generation:
@@ -889,7 +1292,11 @@ class ConsoleBrowserWorker:
         with self.factory() as db:
             changed = db.execute(
                 update(BrowserJob)
-                .where(BrowserJob.id == job.id, BrowserJob.state == "queued")
+                .where(
+                    BrowserJob.id == job.id,
+                    BrowserJob.state == "queued",
+                    BrowserJob.lease_generation == job.lease_generation,
+                )
                 .values(
                     state="running",
                     worker_id=self.worker_id,
@@ -919,59 +1326,45 @@ class ConsoleBrowserWorker:
             generation = self._claim_job(row)
             if generation is None:
                 return False
+            db.expire_all()
             job, session = db.get(BrowserJob, job_id), db.get(BrowserSession, row.session_id)
-            if (
-                not job
-                or not session
-                or session.state != "active"
-                or not self.runtime.handle(session.id)
-            ):
+            if not job or not session or not self.runtime.handle(session.id):
                 if job:
-                    job.state, job.error_code = "failed", "browser_session_not_active"
-                    job.progress = "The visible browser session is not available; reopen it and prepare a fresh approved plan"
+                    self._finish_gate_failure(db, job, "browser_session_not_active")
                     db.commit()
                 return True
-            if (
-                not settings.console_browser_live_enabled
-                or job.account_identity_hash != session.account_identity_hash
-            ):
-                job.state, job.error_code = "failed", "browser_live_gate_or_account_changed"
-                job.progress = "Live browser authorization or selected account changed; prepare a fresh approval"
-                db.commit()
-                return True
-            manifest = db.get(ReleaseManifest, job.manifest_id) if job.manifest_id else None
-            if manifest:
-                try:
-                    _fresh_manifest(db, manifest, "live")
-                except HTTPException:
-                    job.state, job.error_code = "failed", "release_manifest_stale"
-                    db.commit()
-                    return True
-            approval = db.scalar(
-                select(BrowserApproval).where(
-                    BrowserApproval.job_id == job.id,
-                    BrowserApproval.plan_fingerprint == job.plan_fingerprint,
-                )
+            mutating = any(
+                action["action"] in MUTATING_BROWSER_ACTIONS for action in job.action_plan
             )
-            if (
-                not approval
-                or approval.expires_at <= utc_now()
-                or not approval.developer_authorized
-            ):
-                job.state, job.error_code = "failed", "browser_approval_expired"
+            if mutating and not self._acquire_package_lease(db, job):
+                self._finish_gate_failure(db, job, "package_operation_conflict")
                 db.commit()
                 return True
-            if any(
-                action["action"] in {"fill_text", "select_option", "upload_artifact"}
-                for action in job.action_plan
-            ) and not self._acquire_package_lease(db, job):
-                job.state, job.error_code = "failed", "package_operation_conflict"
-                job.progress = "An API edit or another Console operation owns this package; prepare after it is reconciled"
+            try:
+                preflight_browser_action(db, job, session)
+            except BrowserGateError as exc:
+                self._finish_gate_failure(db, job, str(exc))
                 db.commit()
                 return True
             db.commit()
         self._execute_plan(job_id, generation)
         return True
+
+    @staticmethod
+    def _finish_gate_failure(db: Session, job: BrowserJob, code: str) -> None:
+        """Stop before the next action. Keep the lease blocked if any mutation may have run."""
+        uncertain = browser_job_has_uncertain_mutation(db, job.id)
+        job.state = "unknown" if uncertain else "failed"
+        job.error_code = code
+        job.progress = (
+            "A safety recheck failed after Console form changes; reconcile before retrying"
+            if uncertain
+            else "A safety recheck failed before any Console change; prepare a fresh approved plan"
+        )
+        job.worker_id, job.lease_expires_at = None, None
+        set_owned_lease_state(
+            db, job.package_name, "browser", job.id, "blocked" if uncertain else "released"
+        )
 
     @staticmethod
     def _acquire_package_lease(db: Session, job: BrowserJob) -> bool:
@@ -988,28 +1381,9 @@ class ConsoleBrowserWorker:
             )
         ):
             return False
-        lease = db.get(PlayConsolePackageLease, job.package_name)
-        if lease and lease.state != "released":
-            return False
-        if lease:
-            lease.owner_kind, lease.owner_id = "browser", job.id
-            lease.account_identity_hash, lease.state = job.account_identity_hash, "held"
-        else:
-            try:
-                with db.begin_nested():
-                    db.add(
-                        PlayConsolePackageLease(
-                            package_name=job.package_name,
-                            owner_kind="browser",
-                            owner_id=job.id,
-                            account_identity_hash=job.account_identity_hash,
-                            state="held",
-                        )
-                    )
-                    db.flush()
-            except IntegrityError:
-                return False
-        return True
+        return acquire_package_lease(
+            db, job.package_name, "browser", job.id, job.account_identity_hash
+        )
 
     def _execute_plan(self, job_id: str, generation: int) -> None:
         with self.factory() as db:
@@ -1022,6 +1396,7 @@ class ConsoleBrowserWorker:
             actions = job.action_plan
             start_index = job.next_action_index
         for index in range(start_index, len(actions)):
+            action = actions[index]
             with self.factory() as db:
                 job = db.get(BrowserJob, job_id)
                 session = db.get(BrowserSession, job.session_id) if job else None
@@ -1032,7 +1407,7 @@ class ConsoleBrowserWorker:
                     or job.state != "running"
                 ):
                     return
-                if job.cancel_requested or utc_now() >= job.deadline_at:
+                if job.cancel_requested or utc_now() >= _aware(job.deadline_at):
                     self._stop_job(
                         db,
                         job,
@@ -1044,7 +1419,16 @@ class ConsoleBrowserWorker:
                         else "browser_deadline_exceeded",
                     )
                     return
-                action = actions[index]
+                try:
+                    preflight_browser_action(db, job, session, action=action)
+                    if action["action"] in MUTATING_BROWSER_ACTIONS:
+                        observed = verify_console_identity(page, job, session)
+                        if not job.console_identity:
+                            job.console_identity = observed
+                except BrowserGateError as exc:
+                    self._finish_gate_failure(db, job, str(exc))
+                    db.commit()
+                    return
                 attempt = BrowserActionAttempt(
                     job_id=job.id,
                     action_index=index,
@@ -1066,35 +1450,27 @@ class ConsoleBrowserWorker:
                     )
                     if not job or job.lease_generation != generation:
                         return
-                    if result.get("intervention"):
-                        job.state = "awaiting_manual_intervention"
-                        job.progress = result["intervention"]["message"]
+                    if result.get("intervention") or result.get("confirmation"):
+                        intervention = result.get("intervention") or {
+                            "type": "developer_confirmation",
+                            "message": result["confirmation"],
+                        }
+                        job.state = (
+                            "awaiting_manual_intervention"
+                            if result.get("intervention")
+                            else "awaiting_confirmation"
+                        )
+                        job.progress = intervention["message"]
+                        # Any pause revokes the current authorization; resuming needs a fresh one.
+                        job.authorization_sequence += 1
+                        job.worker_id, job.lease_expires_at = None, None
                         db.add(
                             ManualInterventionRequest(
                                 application_id=job.application_id,
                                 session_id=job.session_id,
                                 job_id=job.id,
-                                intervention_type=result["intervention"]["type"],
-                                message=result["intervention"]["message"],
-                            )
-                        )
-                        attempt.state, attempt.summary, attempt.completed_at = (
-                            "waiting",
-                            _clean_text(job.progress, 500),
-                            utc_now(),
-                        )
-                        db.commit()
-                        return
-                    if result.get("confirmation"):
-                        job.state = "awaiting_confirmation"
-                        job.progress = result["confirmation"]
-                        db.add(
-                            ManualInterventionRequest(
-                                application_id=job.application_id,
-                                session_id=job.session_id,
-                                job_id=job.id,
-                                intervention_type="developer_confirmation",
-                                message=job.progress,
+                                intervention_type=intervention["type"],
+                                message=intervention["message"],
                             )
                         )
                         attempt.state, attempt.summary, attempt.completed_at = (
@@ -1135,11 +1511,15 @@ class ConsoleBrowserWorker:
                     )
                     if not job or job.lease_generation != generation:
                         return
-                    uncertain = action["action"] in {
-                        "fill_text",
-                        "select_option",
-                        "upload_artifact",
-                    }
+                    current_uncertain = action["action"] in MUTATING_BROWSER_ACTIONS
+                    attempt.state, attempt.completed_at = (
+                        "unknown" if current_uncertain else "failed",
+                        utc_now(),
+                    )
+                    db.flush()
+                    # Earlier completed mutations keep the outcome uncertain even if this
+                    # failing action was read-only.
+                    uncertain = current_uncertain or browser_job_has_uncertain_mutation(db, job.id)
                     job.state = "unknown" if uncertain else "failed"
                     job.error_code = (
                         "browser_page_changed"
@@ -1149,14 +1529,15 @@ class ConsoleBrowserWorker:
                     job.progress = (
                         "Browser action stopped; inspect the Console and evidence before retrying"
                     )
-                    attempt.state, attempt.summary, attempt.completed_at = (
-                        "unknown" if uncertain else "failed",
-                        job.progress,
-                        utc_now(),
+                    attempt.summary = job.progress
+                    job.worker_id, job.lease_expires_at = None, None
+                    set_owned_lease_state(
+                        db,
+                        job.package_name,
+                        "browser",
+                        job.id,
+                        "blocked" if uncertain else "released",
                     )
-                    lease = db.get(PlayConsolePackageLease, job.package_name)
-                    if lease and lease.owner_kind == "browser" and lease.owner_id == job.id:
-                        lease.state = "blocked" if uncertain else "released"
                     db.commit()
                 return
         with self.factory() as db:
@@ -1168,34 +1549,24 @@ class ConsoleBrowserWorker:
                     None,
                     None,
                 )
-                lease = db.get(PlayConsolePackageLease, job.package_name)
-                if lease and lease.owner_kind == "browser" and lease.owner_id == job.id:
-                    lease.state = "released"
+                set_owned_lease_state(db, job.package_name, "browser", job.id, "released")
                 db.commit()
 
     @staticmethod
     def _stop_job(
         db: Session, job: BrowserJob, session: BrowserSession, index: int, state: str, code: str
     ) -> None:
-        attempted_mutation = db.scalar(
-            select(BrowserActionAttempt.id).where(
-                BrowserActionAttempt.job_id == job.id,
-                BrowserActionAttempt.state == "completed",
-                BrowserActionAttempt.action_type.in_(
-                    {"fill_text", "select_option", "upload_artifact"}
-                ),
-            )
-        )
-        uncertain = bool(attempted_mutation)
+        uncertain = browser_job_has_uncertain_mutation(db, job.id)
         job.state, job.error_code = ("unknown", code) if uncertain else (state, code)
         job.progress = (
             "External form state may have changed; inspect before retry"
             if uncertain
             else "Stopped before external form changes"
         )
-        lease = db.get(PlayConsolePackageLease, job.package_name)
-        if lease and lease.owner_kind == "browser" and lease.owner_id == job.id:
-            lease.state = "blocked" if uncertain else "released"
+        job.worker_id, job.lease_expires_at = None, None
+        set_owned_lease_state(
+            db, job.package_name, "browser", job.id, "blocked" if uncertain else "released"
+        )
         db.commit()
 
     def _execute_action(self, page, session: BrowserSession, job: BrowserJob, action: dict) -> dict:
@@ -1306,13 +1677,17 @@ def _artifact_for_action(factory: sessionmaker, job: BrowserJob, action: dict) -
                 raise RuntimeError("artifact_not_in_manifest")
             build = db.get(BuildJob, artifact.job_id)
             if not build or not belongs_to_build(
-                artifact.relative_path, job.application_id, build.id
+                artifact.relative_path, job.application_id, build.id, artifact.sha256
             ):
                 raise RuntimeError("artifact_path_invalid")
-            path = verified_path(artifact.relative_path)
-            if hashlib.sha256(path.read_bytes()).hexdigest() != manifest.artifact_sha256:
+            if artifact.sha256 != manifest.artifact_sha256:
                 raise RuntimeError("artifact_changed")
-            return path
+            # verified_path re-hashes the stored file and refuses symlinks or traversal.
+            return verified_path(
+                Path(settings.build_artifact_dir).expanduser(),
+                artifact.relative_path,
+                manifest.artifact_sha256,
+            )
         manifest = db.get(ReleaseManifest, job.manifest_id)
         asset = db.get(AssetVersion, action.get("asset_id"))
         if (
@@ -1494,9 +1869,15 @@ def verify_console_account(
             status_code=409,
             detail="Complete Google authentication manually and verify the Console session first",
         )
-    identity = hashlib.sha256(payload.account_email.strip().casefold().encode()).hexdigest()
+    identity = _email_hash(payload.account_email)
     profile.account_identity_hash = identity
     session.account_identity_hash = identity
+    # Typed confirmation is only developer-confirmed; the worker upgrades it to
+    # independently verified when the browser's own account control shows this account.
+    profile.account_identity_source = IDENTITY_DEVELOPER
+    session.account_identity_source = IDENTITY_DEVELOPER
+    session.account_verified_at = utc_now()
+    apply_observed_identity(db, session)
     for intervention in db.scalars(
         select(ManualInterventionRequest).where(
             ManualInterventionRequest.session_id == session.id,
@@ -1511,7 +1892,7 @@ def verify_console_account(
             application_id=application_id,
             actor=user,
             action="console_account_identity_confirmed",
-            state="developer_confirmed",
+            state=session.account_identity_source,
             details={"profile_id": profile.id, "identity_hash_prefix": identity[:12]},
         )
     )
@@ -1519,6 +1900,10 @@ def verify_console_account(
     return {
         "profile_id": profile.id,
         "account_verified": True,
+        "account_identity_status": _identity_status(
+            session.account_identity_hash, session.account_identity_source
+        ),
+        "independently_verified": session.account_identity_source == IDENTITY_VERIFIED,
         "identity_hash_prefix": identity[:12],
         "email_persisted": False,
         "session_id": session.id,
@@ -1628,13 +2013,17 @@ def console_session_health(
         return {**_session_json(row), "external_request_made": False}
     worker = getattr(request.app.state, "console_browser_worker", None)
     handle = worker.runtime.handle(row.id) if worker else None
+    # Health checks never override a close request, a terminal state, or a session
+    # the worker is still opening (that would discard the worker's result).
+    observable = row.state in {"active", "manual_auth_required"}
     if not handle:
-        if row.state in {"active", "starting"}:
+        if row.state == "active":
             row.state, row.last_error_code = "manual_auth_required", "browser_handle_unavailable"
             row.worker_id = None
             row.lease_generation += 1
-    else:
+    elif observable:
         _playwright, _context, page = handle
+        # Only page.url is read here: Playwright objects belong to the worker thread.
         parsed = urlsplit(page.url)
         try:
             origin, _path = _safe_console_url(
@@ -1642,7 +2031,8 @@ def console_session_health(
             )
         except HTTPException:
             origin = None
-            row.state, row.last_error_code = "failed", "browser_origin_rejected"
+            row.state, row.last_error_code = "close_requested", "browser_origin_rejected"
+            row.cancel_requested = True
         row.current_origin = origin
         if origin == AUTH_ORIGIN:
             row.state = "manual_auth_required"
@@ -1664,7 +2054,9 @@ def console_session_health(
                     )
                 )
         elif origin == PLAY_ORIGIN:
-            row.state, row.last_error_code = "active", None
+            row.state = "active"
+            if row.last_error_code in {"manual_google_auth_required", "browser_handle_unavailable"}:
+                row.last_error_code = None
         row.last_health_check_at = utc_now()
     db.commit()
     return {
@@ -1672,6 +2064,11 @@ def console_session_health(
         "external_request_made": True,
         "health_status": row.state,
         "browser_handle_available": bool(handle),
+        "blocked_request_summary": dict(
+            sorted(getattr(worker.runtime, "blocked_requests", {}).items())[:20]
+        )
+        if worker
+        else {},
     }
 
 
@@ -1685,7 +2082,8 @@ def close_console_session(
     row = db.get(BrowserSession, session_id)
     if not row or row.application_id != application_id:
         raise HTTPException(status_code=404, detail="Browser session not found")
-    if row.execution_mode == "live" and row.state not in {"closed", "failed"}:
+    if row.execution_mode == "live" and row.state != "closed":
+        # Failed sessions may still own an open window; the worker closes the handle.
         row.state, row.cancel_requested = "close_requested", True
     else:
         row.state, row.closed_at = "closed", utc_now()
@@ -1847,7 +2245,12 @@ def approve_browser_job(
 ) -> dict:
     job = _get_browser_job(db, application_id, job_id)
     session = db.get(BrowserSession, job.session_id)
-    if not session or job.state != "prepared" or payload.fingerprint != job.plan_fingerprint:
+    reapproval = job.state == "awaiting_reapproval"
+    if (
+        not session
+        or job.state not in {"prepared", "awaiting_reapproval"}
+        or payload.fingerprint != job.plan_fingerprint
+    ):
         raise HTTPException(
             status_code=409, detail="Approval must match the unmodified action-plan preview"
         )
@@ -1858,11 +2261,30 @@ def approve_browser_job(
             not settings.console_browser_live_enabled
             or session.state != "active"
             or session.account_identity_hash != job.account_identity_hash
+            or session.account_identity_source == IDENTITY_MISMATCH
+            or _aware(session.deadline_at) <= utc_now()
+            or _aware(job.deadline_at) <= utc_now()
         ):
             raise HTTPException(
                 status_code=409,
-                detail="Live mode, account identity, or session changed after preview",
+                detail="Live mode, account identity, session, or deadline changed after preview",
             )
+        if reapproval:
+            last_auth = db.scalar(
+                select(ManualInterventionRequest.requested_at)
+                .where(
+                    ManualInterventionRequest.job_id == job.id,
+                    ManualInterventionRequest.intervention_type == "authentication",
+                )
+                .order_by(ManualInterventionRequest.requested_at.desc())
+                .limit(1)
+            )
+            verified_at = _aware(session.account_verified_at)
+            if last_auth and (not verified_at or verified_at <= _aware(last_auth)):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Confirm the selected account again after manual Google authentication",
+                )
         if job.manifest_id:
             manifest = _manifest(db, application_id, job.manifest_id)
             _fresh_manifest(db, manifest, "live")
@@ -1882,19 +2304,28 @@ def approve_browser_job(
                     status_code=409, detail="Compliance evidence changed after browser-plan preview"
                 )
     expires = utc_now() + timedelta(minutes=5)
-    row = BrowserApproval(
-        job_id=job.id,
-        manifest_id=job.manifest_id,
-        compliance_report_id=job.compliance_report_id,
-        plan_fingerprint=job.plan_fingerprint,
-        package_name=job.package_name,
-        execution_mode=job.execution_mode,
-        account_identity_hash=job.account_identity_hash,
-        approved_by=user,
-        developer_authorized=True,
-        expires_at=expires,
+    row = db.scalar(
+        select(BrowserApproval).where(
+            BrowserApproval.job_id == job.id,
+            BrowserApproval.plan_fingerprint == job.plan_fingerprint,
+        )
     )
-    db.add(row)
+    if row is None:
+        row = BrowserApproval(
+            job_id=job.id,
+            plan_fingerprint=job.plan_fingerprint,
+            approved_by=user,
+            expires_at=expires,
+        )
+        db.add(row)
+    # One approval row per plan; each approval is bound to the current authorization
+    # sequence, so an approval granted before an intervention can never authorize after it.
+    row.manifest_id, row.compliance_report_id = job.manifest_id, job.compliance_report_id
+    row.package_name, row.execution_mode = job.package_name, job.execution_mode
+    row.account_identity_hash = job.account_identity_hash
+    row.approved_by, row.developer_authorized = user, True
+    row.authorized_sequence, row.expires_at = job.authorization_sequence, expires
+    row.approved_at = utc_now()
     job.approved_by, job.approved_at, job.approval_expires_at = user, utc_now(), expires
     if job.execution_mode == "mock":
         job.state, job.progress = (
@@ -1907,12 +2338,17 @@ def approve_browser_job(
             "Plan validated locally; no browser or Google request was made",
         )
     else:
-        job.state, job.progress = "queued", "Queued for visible Playwright execution"
+        job.state, job.progress = (
+            "queued",
+            "Re-authorized after intervention; queued to resume"
+            if reapproval
+            else "Queued for visible Playwright execution",
+        )
     db.add(
         SanitizedAuditLog(
             application_id=application_id,
             actor=user,
-            action="console_browser_plan_approved",
+            action="console_browser_plan_reapproved" if reapproval else "console_browser_plan_approved",
             state=job.state,
             fingerprint=job.plan_fingerprint,
             details={
@@ -2041,28 +2477,15 @@ def cancel_browser_job(
     user: str = Depends(current_user),
 ) -> dict:
     job = _get_browser_job(db, application_id, job_id)
-    if job.state not in {
-        "queued",
-        "running",
-        "awaiting_confirmation",
-        "awaiting_manual_intervention",
-    }:
+    if job.state not in {"queued", "running", *PAUSED_JOB_STATES}:
         raise HTTPException(status_code=409, detail="Browser job is not cancellable")
     job.cancel_requested = True
     if job.state != "running":
-        mutation_done = db.scalar(
-            select(BrowserActionAttempt.id).where(
-                BrowserActionAttempt.job_id == job.id,
-                BrowserActionAttempt.state == "completed",
-                BrowserActionAttempt.action_type.in_(
-                    {"fill_text", "select_option", "upload_artifact"}
-                ),
-            )
-        )
+        mutation_done = browser_job_has_uncertain_mutation(db, job.id)
         job.state = "unknown" if mutation_done else "cancelled"
-        lease = db.get(PlayConsolePackageLease, job.package_name)
-        if lease and lease.owner_kind == "browser" and lease.owner_id == job.id:
-            lease.state = "blocked" if mutation_done else "released"
+        set_owned_lease_state(
+            db, job.package_name, "browser", job.id, "blocked" if mutation_done else "released"
+        )
     db.add(
         SanitizedAuditLog(
             application_id=application_id,
@@ -2087,15 +2510,18 @@ def reconcile_browser_job(
 ) -> dict:
     job = _get_browser_job(db, application_id, job_id)
     manifest = _manifest(db, application_id, job.manifest_id) if job.manifest_id else None
-    lease = db.get(PlayConsolePackageLease, job.package_name)
+    lease = current_lease(db, job.package_name)
+    binding_ok = (
+        manifest is not None
+        and manifest.fingerprint == payload.manifest_fingerprint
+        and manifest.package_name == job.package_name
+    ) or (manifest is None and payload.plan_fingerprint == job.plan_fingerprint)
     if (
         job.state not in {"unknown", "blocked"}
         or job.execution_mode != "live"
-        or job.workflow_type != "store_listing"
-        or not manifest
-        or manifest.fingerprint != payload.manifest_fingerprint
-        or manifest.package_name != payload.package_name
-        or job.package_name != manifest.package_name
+        or job.workflow_type not in {"application_registration", "compliance", "store_listing"}
+        or not binding_ok
+        or payload.package_name != job.package_name
         or not lease
         or lease.owner_kind != "browser"
         or lease.owner_id != job.id
@@ -2103,7 +2529,12 @@ def reconcile_browser_job(
     ):
         raise HTTPException(
             status_code=409,
-            detail="Only a blocked, uncertain live listing workflow bound to this exact release can be reconciled",
+            detail="Only a blocked, uncertain live browser workflow bound to this exact plan or release can be reconciled",
+        )
+    if payload.observed_status == "manifest_matches" and manifest is None:
+        raise HTTPException(
+            status_code=422,
+            detail="Workflows without a release manifest can only confirm no change or remain unresolved",
         )
     note = redact_secrets(payload.evidence_note.strip(), limit=2000)
     if not payload.developer_confirmed or len(note) < 20 or contains_secret_material(note):
@@ -2127,10 +2558,11 @@ def reconcile_browser_job(
         raise HTTPException(status_code=422, detail="A manifest-matching observation must include recorded screenshot evidence")
     record = ReconciliationRecord(
         application_id=application_id,
-        manifest_id=manifest.id,
+        manifest_id=manifest.id if manifest else None,
         browser_job_id=job.id,
-        package_name=manifest.package_name,
-        manifest_fingerprint=manifest.fingerprint,
+        package_name=job.package_name,
+        manifest_fingerprint=manifest.fingerprint if manifest else None,
+        plan_fingerprint=job.plan_fingerprint,
         observed_status=payload.observed_status,
         evidence_note=note,
         evidence_ids=[item.id for item in evidence_rows],
@@ -2142,12 +2574,12 @@ def reconcile_browser_job(
     db.add(record)
     if payload.observed_status == "manifest_matches":
         job.state, job.error_code = "completed", None
-        job.progress = "Developer confirmed the listing matches the approved manifest using recorded Console evidence"
-        lease.state = "released"
+        job.progress = "Developer confirmed Console state matches the approved manifest using recorded evidence"
+        release_blocked_lease_after_reconciliation(db, job.package_name, "browser", job.id)
     elif payload.observed_status == "no_change_confirmed":
         job.state, job.error_code = "failed", "manual_reconciliation_confirmed_no_change"
-        job.progress = "Developer confirmed no listing change remains; prepare a fresh approved plan before retry"
-        lease.state = "released"
+        job.progress = "Developer confirmed no Console change remains; prepare a fresh approved plan before retry"
+        release_blocked_lease_after_reconciliation(db, job.package_name, "browser", job.id)
     else:
         job.state, job.error_code = "unknown", "manual_reconciliation_unresolved"
         job.progress = "Review did not establish the external outcome; the package remains blocked"
@@ -2157,14 +2589,16 @@ def reconcile_browser_job(
             actor=user,
             action="console_browser_manual_reconciliation",
             state=payload.observed_status,
-            fingerprint=manifest.fingerprint,
+            fingerprint=manifest.fingerprint if manifest else job.plan_fingerprint,
             details={"job_id": job.id, "package_name": job.package_name,
                      "evidence_ids": [item.id for item in evidence_rows],
                      "package_lock_released": record.lock_released},
         )
     )
     db.commit()
-    return {"id": record.id, "job_id": job.id, "manifest_fingerprint": manifest.fingerprint,
+    return {"id": record.id, "job_id": job.id,
+        "manifest_fingerprint": manifest.fingerprint if manifest else None,
+        "plan_fingerprint": job.plan_fingerprint,
         "observed_status": record.observed_status, "lock_released": record.lock_released,
         "state": job.state, "confirmed_by": user, "confirmed_at": _iso(record.confirmed_at)}
 
@@ -2192,7 +2626,16 @@ def resolve_browser_intervention(
     if not payload.developer_confirmed:
         raise HTTPException(status_code=422, detail="Developer confirmation is required")
     session = db.get(BrowserSession, job.session_id)
-    if payload.decision == "continue":
+    if job.state not in {"awaiting_confirmation", "awaiting_manual_intervention"}:
+        raise HTTPException(status_code=409, detail="Browser job is not waiting for this intervention")
+    if payload.decision in {"continue", "manual_action_completed"}:
+        if payload.decision == "manual_action_completed" and (
+            intervention.intervention_type != "developer_confirmation"
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="Manual action completion applies only to an explicit developer-confirmation checkpoint",
+            )
         if intervention.intervention_type == "authentication" and (
             not session or session.state != "active" or not session.account_identity_hash
         ):
@@ -2200,37 +2643,21 @@ def resolve_browser_intervention(
                 status_code=409,
                 detail="Authenticate manually and verify the selected account before continuing",
             )
+        # Resolving an intervention never resumes execution by itself: the developer must
+        # re-approve the unchanged plan, which rechecks account, session, evidence and lease.
+        job.authorization_sequence += 1
         job.state, job.progress = (
-            "queued",
-            "Developer resolved the intervention; continuing with the next approved action",
-        )
-        job.next_action_index += 1
-    elif payload.decision == "manual_action_completed":
-        if intervention.intervention_type != "developer_confirmation":
-            raise HTTPException(
-                status_code=422,
-                detail="Manual action completion applies only to an explicit developer-confirmation checkpoint",
-            )
-        job.state, job.progress = (
-            "queued",
-            "Developer confirmed the manual step; continuing with the next approved action",
+            "awaiting_reapproval",
+            "Intervention resolved; re-approve the unchanged plan to resume",
         )
         job.next_action_index += 1
     else:
         job.cancel_requested = True
-        mutation_done = db.scalar(
-            select(BrowserActionAttempt.id).where(
-                BrowserActionAttempt.job_id == job.id,
-                BrowserActionAttempt.state == "completed",
-                BrowserActionAttempt.action_type.in_(
-                    {"fill_text", "select_option", "upload_artifact"}
-                ),
-            )
-        )
+        mutation_done = browser_job_has_uncertain_mutation(db, job.id)
         job.state = "unknown" if mutation_done else "cancelled"
-        lease = db.get(PlayConsolePackageLease, job.package_name)
-        if lease and lease.owner_kind == "browser" and lease.owner_id == job.id:
-            lease.state = "blocked" if mutation_done else "released"
+        set_owned_lease_state(
+            db, job.package_name, "browser", job.id, "blocked" if mutation_done else "released"
+        )
     intervention.state, intervention.decision = "resolved", payload.decision
     intervention.resolved_at, intervention.resolved_by = utc_now(), user
     db.add(

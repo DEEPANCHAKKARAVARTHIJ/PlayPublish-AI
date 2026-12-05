@@ -53,6 +53,7 @@ from backend.database.models import (
     TrackSnapshot,
 )
 from backend.google_play import GooglePlayApiClient, GooglePlayError, make_publisher
+from backend.package_leases import acquire_package_lease, current_lease
 from backend.security.secrets import contains_secret_material, redact_secrets
 from backend.settings import settings
 
@@ -655,6 +656,53 @@ def _release_package_lock(db: Session, job_id: str, *, blocked: bool = False) ->
         shared.state = "blocked" if blocked else "released"
 
 
+EDIT_TERMINAL_OPERATIONS = frozenset({"create_edit", "commit_edit", "reconcile", "abandon_edit"})
+
+
+def _restore_held_package_lock(db: Session, owner_job_id: str) -> None:
+    lock = db.scalar(
+        select(GooglePlayPackageLock).where(GooglePlayPackageLock.publishing_job_id == owner_job_id)
+    )
+    if lock:
+        lock.state = "held"
+    shared = db.scalar(
+        select(PlayConsolePackageLease).where(
+            PlayConsolePackageLease.owner_kind == "publishing",
+            PlayConsolePackageLease.owner_id == owner_job_id,
+        )
+    )
+    if shared:
+        shared.state = "held"
+
+
+def _edit_for_job(db: Session, job: PublishingJob) -> PlayEditSession | None:
+    edit = db.scalar(select(PlayEditSession).where(PlayEditSession.job_id == job.id))
+    if edit is None and isinstance((job.operation_payload or {}).get("edit_session_id"), str):
+        edit = db.get(PlayEditSession, job.operation_payload["edit_session_id"])
+        if edit and edit.application_id != job.application_id:
+            edit = None
+    return edit
+
+
+def _edit_has_other_uncertain_job(
+    db: Session, edit: PlayEditSession, job: PublishingJob
+) -> bool:
+    """Any other operation on the same edit whose external outcome is still unknown."""
+    for other in db.scalars(
+        select(PublishingJob).where(
+            PublishingJob.application_id == job.application_id,
+            PublishingJob.manifest_id == job.manifest_id,
+            PublishingJob.id != job.id,
+            PublishingJob.state.in_(("unknown", "blocked")),
+        )
+    ):
+        if other.id == edit.job_id or (other.operation_payload or {}).get(
+            "edit_session_id"
+        ) == edit.id:
+            return True
+    return False
+
+
 def _completed_edit_operations(db: Session, edit: PlayEditSession) -> set[str]:
     completed: set[str] = set()
     for attempt in db.scalars(
@@ -826,6 +874,13 @@ def _manifest_ready(
     compliance = db.get(ComplianceReport, payload.compliance_report_id)
     if not all((artifact, analysis, listing, compliance)):
         raise HTTPException(status_code=404, detail="Manifest evidence record was not found")
+    if (analysis.summary or {}).get("simulated") or (artifact.validation or {}).get("simulated"):
+        # Orchestrator simulations use deterministic fixture evidence; it can never
+        # become a real release manifest in any execution mode.
+        raise HTTPException(
+            status_code=409,
+            detail="Simulated workflow evidence cannot be used in a release manifest",
+        )
     build = db.get(BuildJob, artifact.job_id)
     if (
         not build
@@ -1533,12 +1588,18 @@ def test_connection(
                 status_code=409,
                 detail="This package and Google principal already have an active or uncertain Publishing API edit",
             )
-        shared_lease = db.get(PlayConsolePackageLease, row.package_name)
-        if shared_lease and shared_lease.state != "released":
-            shared_lease = None
+        if not acquire_package_lease(
+            db,
+            row.package_name,
+            "connection_test",
+            str(uuid4()),
+            publisher.credential_identity_hash,
+        ):
+            db.rollback()
             raise HTTPException(
                 status_code=409, detail="This package is locked by another Play Console workflow"
             )
+        shared_lease = current_lease(db, row.package_name)
         if temporary_lock:
             temporary_lock.publishing_job_id, temporary_lock.state = None, "held"
         else:
@@ -1549,21 +1610,6 @@ def test_connection(
                 state="held",
             )
             db.add(temporary_lock)
-        if shared_lease:
-            shared_lease.owner_kind, shared_lease.owner_id = "connection_test", str(uuid4())
-            shared_lease.account_identity_hash, shared_lease.state = (
-                publisher.credential_identity_hash,
-                "held",
-            )
-        else:
-            shared_lease = PlayConsolePackageLease(
-                package_name=row.package_name,
-                owner_kind="connection_test",
-                owner_id=str(uuid4()),
-                account_identity_hash=publisher.credential_identity_hash,
-                state="held",
-            )
-            db.add(shared_lease)
         db.commit()
         lock_acquired = True
         edit = publisher.create_edit()
@@ -2331,22 +2377,36 @@ def enqueue_operation(
                 status_code=409,
                 detail="Another Play edit is already open or being created for this application",
             )
-        package_lock = db.scalar(
-            select(GooglePlayPackageLock).where(
+        taken = db.execute(
+            update(GooglePlayPackageLock)
+            .where(
+                GooglePlayPackageLock.package_name == manifest.package_name,
+                GooglePlayPackageLock.credential_identity_hash == identity,
+                GooglePlayPackageLock.state == "released",
+            )
+            .values(
+                publishing_job_id=operation_job.id,
+                state="held",
+                lease_generation=GooglePlayPackageLock.lease_generation + 1,
+                updated_at=datetime.now(UTC),
+            )
+            .execution_options(synchronize_session=False)
+        ).rowcount
+        existing_lock = db.scalar(
+            select(GooglePlayPackageLock.id).where(
                 GooglePlayPackageLock.package_name == manifest.package_name,
                 GooglePlayPackageLock.credential_identity_hash == identity,
             )
         )
-        if package_lock and package_lock.state not in {"released"}:
+        if not taken and existing_lock:
             db.rollback()
             raise HTTPException(
                 status_code=409,
                 detail="This package and Google principal already have an active or uncertain Publishing API edit",
             )
-        if package_lock:
-            package_lock.publishing_job_id, package_lock.state = operation_job.id, "held"
-            package_lock.lease_generation += 1
-        else:
+        if not taken:
+            # A concurrent insert of the same (package, principal) fails on the unique
+            # constraint at commit and is reported as a 409 below.
             db.add(
                 GooglePlayPackageLock(
                     package_name=manifest.package_name,
@@ -2355,25 +2415,13 @@ def enqueue_operation(
                     state="held",
                 )
             )
-        shared_lease = db.get(PlayConsolePackageLease, manifest.package_name)
-        if shared_lease and shared_lease.state != "released":
+        if not acquire_package_lease(
+            db, manifest.package_name, "publishing", operation_job.id, identity
+        ):
             db.rollback()
             raise HTTPException(
                 status_code=409,
                 detail="This Play package is reserved by another browser or API workflow",
-            )
-        if shared_lease:
-            shared_lease.owner_kind, shared_lease.owner_id = "publishing", operation_job.id
-            shared_lease.account_identity_hash, shared_lease.state = identity, "held"
-        else:
-            db.add(
-                PlayConsolePackageLease(
-                    package_name=manifest.package_name,
-                    owner_kind="publishing",
-                    owner_id=operation_job.id,
-                    account_identity_hash=identity,
-                    state="held",
-                )
             )
     elif edit is not None:
         locked = db.execute(
@@ -2801,19 +2849,9 @@ def manual_reconcile_publishing(
         job.progress = (
             "Developer review did not establish the external outcome; package remains blocked"
         )
-    edit = db.scalar(select(PlayEditSession).where(PlayEditSession.job_id == job.id))
-    if edit:
-        edit.state = (
-            "committed_manually_verified"
-            if payload.observed_status == "release_present"
-            else (
-                "manually_reconciled_no_change"
-                if payload.observed_status == "no_change_confirmed"
-                else "blocked"
-            )
-        )
-        edit.last_reconciled_at = datetime.now(UTC)
-    _release_package_lock(db, job.id, blocked=payload.observed_status == "unresolved")
+    edit = _edit_for_job(db, job)
+    # Locks are owned by the create_edit job, not by the operation being reconciled.
+    lock_owner_id = edit.job_id if edit else job.id
     for attempt in db.scalars(
         select(ExternalOperationAttempt).where(ExternalOperationAttempt.job_id == job.id)
     ):
@@ -2821,6 +2859,39 @@ def manual_reconcile_publishing(
             "manual_reconciled" if payload.observed_status != "unresolved" else "unknown"
         )
         attempt.error_code = job.error_code
+    db.flush()
+    sibling_uncertain = _edit_has_other_uncertain_job(db, edit, job) if edit else False
+    edit_closed = edit is None or job.operation in EDIT_TERMINAL_OPERATIONS
+    if payload.observed_status == "unresolved" or sibling_uncertain:
+        _release_package_lock(db, lock_owner_id, blocked=True)
+        if edit:
+            edit.state = "blocked"
+    elif edit_closed:
+        if edit:
+            edit.state = (
+                "committed_manually_verified"
+                if payload.observed_status == "release_present"
+                else "manually_reconciled_no_change"
+            )
+            connection = db.scalar(
+                select(GooglePlayConnection).where(
+                    GooglePlayConnection.application_id == application_id
+                )
+            )
+            if connection and connection.active_edit_job_id == lock_owner_id:
+                connection.active_edit_job_id = None
+        _release_package_lock(db, lock_owner_id)
+    else:
+        # A mid-edit operation confirmed as not applied: the edit stays open and owned.
+        _restore_held_package_lock(db, lock_owner_id)
+        edit.state = "open"
+    if edit:
+        edit.last_reconciled_at = datetime.now(UTC)
+        if edit.active_operation_job_id == job.id:
+            edit.active_operation_job_id = None
+    record.lock_released = (
+        payload.observed_status != "unresolved" and not sibling_uncertain and edit_closed
+    )
     db.add(
         SanitizedAuditLog(
             application_id=application_id,

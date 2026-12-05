@@ -24,6 +24,12 @@ def reject_symlink_components(path: Path) -> None:
             raise BuildEngineError("signing", "Signing storage path cannot contain symlinks.")
 
 
+def _windows_tool(name: str) -> str:
+    """Resolve a Windows system tool by absolute path so PATH entries cannot shadow it."""
+    root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+    return str(Path(root) / "System32" / name)
+
+
 def secure_signing_path(path: Path, *, directory: bool = False) -> None:
     """Restrict signing material to the service account and SYSTEM on Windows; use 0700/0600 on POSIX."""
     reject_symlink_components(path)
@@ -37,7 +43,7 @@ def secure_signing_path(path: Path, *, directory: bool = False) -> None:
         return
     try:
         identity = subprocess.run(
-            ["whoami", "/user", "/fo", "csv", "/nh"],
+            [_windows_tool("whoami.exe"), "/user", "/fo", "csv", "/nh"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -54,7 +60,7 @@ def secure_signing_path(path: Path, *, directory: bool = False) -> None:
         inherited = "(OI)(CI)F" if directory else "F"
         result = subprocess.run(
             [
-                "icacls",
+                _windows_tool("icacls.exe"),
                 str(path),
                 "/inheritance:r",
                 "/grant:r",

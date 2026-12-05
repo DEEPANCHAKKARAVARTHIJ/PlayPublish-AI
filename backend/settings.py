@@ -1,5 +1,6 @@
 import json
 import math
+import re
 
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -116,6 +117,67 @@ class Settings(BaseSettings):
     console_browser_live_enabled: bool = Field(
         default=False, validation_alias="CONSOLE_BROWSER_LIVE_ENABLED"
     )
+    # Subresource hosts Play Console and Google sign-in load (static assets, avatars,
+    # first-party API endpoints, Google's own abuse protection). Top-level navigation is
+    # still limited to play.google.com/console and accounts.google.com. Not verified
+    # against a live Console session; extend only with reviewed Google-owned hosts.
+    console_browser_allowed_resource_hosts: str = Field(
+        default=(
+            "www.gstatic.com,ssl.gstatic.com,fonts.gstatic.com,fonts.googleapis.com,"
+            "apis.google.com,www.google.com,www.recaptcha.net,play.googleapis.com,"
+            "www.googleapis.com,content.googleapis.com"
+        ),
+        max_length=4000,
+        validation_alias="CONSOLE_BROWSER_ALLOWED_RESOURCE_HOSTS",
+    )
+    console_browser_allowed_resource_suffixes: str = Field(
+        default=".gstatic.com,.googleusercontent.com,.clients6.google.com",
+        max_length=2000,
+        validation_alias="CONSOLE_BROWSER_ALLOWED_RESOURCE_SUFFIXES",
+    )
+    orchestration_storage_dir: str = Field(
+        default="artifacts/orchestration", validation_alias="ORCHESTRATION_STORAGE_DIR"
+    )
+    orchestration_max_active_runs: int = Field(
+        default=4, ge=1, le=100, validation_alias="ORCHESTRATION_MAX_ACTIVE_RUNS"
+    )
+    orchestration_max_concurrent_steps: int = Field(
+        default=4, ge=1, le=64, validation_alias="ORCHESTRATION_MAX_CONCURRENT_STEPS"
+    )
+    orchestration_max_concurrent_builds: int = Field(
+        default=1, ge=1, le=16, validation_alias="ORCHESTRATION_MAX_CONCURRENT_BUILDS"
+    )
+    orchestration_max_browser_sessions: int = Field(
+        default=1, ge=1, le=8, validation_alias="ORCHESTRATION_MAX_BROWSER_SESSIONS"
+    )
+    orchestration_min_free_disk_mb: int = Field(
+        default=1024, ge=0, le=10_485_760, validation_alias="ORCHESTRATION_MIN_FREE_DISK_MB"
+    )
+    orchestration_step_lease_seconds: int = Field(
+        default=60, ge=10, le=3600, validation_alias="ORCHESTRATION_STEP_LEASE_SECONDS"
+    )
+    orchestration_run_timeout_seconds: int = Field(
+        default=86_400, ge=60, le=2_592_000, validation_alias="ORCHESTRATION_RUN_TIMEOUT_SECONDS"
+    )
+
+    @staticmethod
+    def _host_list(value: str) -> frozenset[str]:
+        return frozenset(
+            item.strip().casefold().rstrip(".")
+            for item in value.split(",")
+            if re.fullmatch(r"\.?[a-z0-9.-]{1,253}", item.strip().casefold())
+        )
+
+    @property
+    def console_browser_resource_hosts(self) -> frozenset[str]:
+        return self._host_list(self.console_browser_allowed_resource_hosts)
+
+    @property
+    def console_browser_resource_host_suffixes(self) -> tuple[str, ...]:
+        return tuple(
+            item if item.startswith(".") else "." + item
+            for item in self._host_list(self.console_browser_allowed_resource_suffixes)
+        )
 
     @field_validator("build_worker_image", "build_validator_image")
     @classmethod
