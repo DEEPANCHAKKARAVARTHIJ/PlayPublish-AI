@@ -13,6 +13,7 @@ from backend.console_agent import (
     _clean_text,
     _safe_console_url,
     _validate_action_shape,
+    _validate_evidence_sources,
 )
 from backend.main import create_app
 
@@ -92,6 +93,15 @@ def test_action_schema_rejects_arbitrary_actions_credentials_and_legal_fields():
         _validate_action_shape(
             BrowserAction(action="fill_text", label="Content rating declaration", value="Everyone"),
             0,
+        )
+    with pytest.raises(HTTPException):
+        _validate_action_shape(
+            BrowserAction(action="select_option", label="Content rating", option="Everyone"),
+            0,
+        )
+    with pytest.raises(HTTPException):
+        _validate_evidence_sources(
+            None, "app", "testing_assistance", {}, [{"action": "fill_text"}], None, None
         )
 
 

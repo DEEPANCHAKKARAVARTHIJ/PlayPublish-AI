@@ -84,7 +84,7 @@ SUPPORTED_ACTIONS = {
     "manual_intervention",
 }
 SENSITIVE_LABEL = re.compile(
-    r"password|passcode|otp|one.?time|recovery|secret|token|cookie|credential|legal|attest|certif|terms|agree|rating submission",
+    r"password|passcode|otp|one.?time|recovery|secret|token|cookie|credential|legal|attest|declaration|certif|terms|agree|rating",
     re.IGNORECASE,
 )
 EMAIL_PATTERN = re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.IGNORECASE)
@@ -355,6 +355,14 @@ def _validate_evidence_sources(
     manifest: ReleaseManifest | None,
     compliance_id: str | None,
 ) -> None:
+    if workflow in {"reconciliation", "testing_assistance"} and any(
+        action["action"] in {"fill_text", "select_option", "upload_artifact"}
+        for action in actions
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="Testing assistance and Console reconciliation workflows are read-only; complete tester activity and form changes manually",
+        )
     if workflow == "application_registration":
         if set(metadata) != {"name", "default_language", "application_type", "pricing"}:
             raise HTTPException(
