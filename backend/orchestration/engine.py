@@ -622,13 +622,13 @@ class OrchestrationEngine:
 
     # ------------------------------------------------------------------ execution
 
-    def _claimable(self, db: Session) -> OrchestrationStep | None:
+    def _claimable(self, db: Session) -> list[OrchestrationStep]:
         now = utc_now()
         running = db.scalar(
             select(func.count()).select_from(OrchestrationStep).where(OrchestrationStep.state == "running")
         )
         if running >= settings.orchestration_max_concurrent_steps:
-            return None
+            return []
         candidates = db.scalars(
             select(OrchestrationStep)
             .join(OrchestrationRun, OrchestrationRun.id == OrchestrationStep.run_id)
@@ -650,7 +650,7 @@ class OrchestrationEngine:
         due_steps.sort(
             key=lambda step: (step.state != "queued", _aware(step.next_attempt_at) or floor)
         )
-        return due_steps[0] if due_steps else None
+        return due_steps
 
     def _claim(self, step: OrchestrationStep) -> tuple[int, bool] | None:
         now = utc_now()
@@ -730,12 +730,19 @@ class OrchestrationEngine:
 
     def execute_next(self) -> bool:
         with self.factory() as db:
-            step = self._claimable(db)
-            if step is None:
-                return False
-            db.expunge(step)
-        previous_state = step.state
-        claim = self._claim(step)
+            candidates = self._claimable(db)
+            for item in candidates:
+                db.expunge(item)
+        if not candidates:
+            return False
+        claim = None
+        for step in candidates:
+            # Concurrent executors race for the same first candidate; the loser moves on
+            # to the next ready step instead of idling, so independent steps run in parallel.
+            previous_state = step.state
+            claim = self._claim(step)
+            if claim is not None:
+                break
         if claim is None:
             return True
         generation, _new_attempt = claim
