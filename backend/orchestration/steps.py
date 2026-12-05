@@ -310,11 +310,13 @@ def acquire_slot(db: Session, kind: str, limit: int, run_id: str, step_id: str) 
     return None
 
 
-def release_slots(db: Session, step_id: str) -> None:
-    for row in db.scalars(
-        select(OrchestrationResourceLock).where(OrchestrationResourceLock.owner_step_id == step_id)
-    ):
+def release_slots(db: Session, step_id: str, kind: str | None = None) -> None:
+    query = select(OrchestrationResourceLock).where(OrchestrationResourceLock.owner_step_id == step_id)
+    if kind:
+        query = query.where(OrchestrationResourceLock.resource_kind == kind)
+    for row in db.scalars(query):
         row.state, row.owner_run_id, row.owner_step_id = "released", None, None
+        row.expires_at = None
 
 
 def workflow_gate_approved(ctx: StepContext, kind: str, subject_id: str, fingerprint: str | None) -> bool:
@@ -341,6 +343,11 @@ def resolve_repository(ctx: StepContext) -> StepOutcome:
         select(RepositoryConnection).where(RepositoryConnection.application_id == ctx.application.id)
     )
     if ctx.simulated:
+        if not ctx.application.simulated:
+            return StepOutcome(
+                "failed", error_code="simulation_isolation",
+                error_message="Simulated workflows only run for simulated applications",
+            )
         if connection is None:
             connection = RepositoryConnection(
                 application_id=ctx.application.id,
@@ -785,17 +792,120 @@ def validate_artifacts(ctx: StepContext) -> StepOutcome:
 # --- Creative Asset Agent ------------------------------------------------------------
 
 
+def _capture_missing(ctx: StepContext) -> list[str]:
+    """Every capture prerequisite is checked explicitly; nothing is assumed ready."""
+    from backend.api.routes import detect_adb_devices
+    from backend.database.models import ScreenshotScenario
+
+    options = ctx.options
+    missing = []
+    readiness = detect_adb_devices()
+    if not readiness.get("adb_path"):
+        missing.append("ADB is not available on the backend host")
+    artifact = ctx.db.get(BuildArtifact, options.get("capture_apk_artifact_id") or "")
+    build = ctx.db.get(BuildJob, artifact.job_id) if artifact else None
+    if artifact is None:
+        missing.append("Select a verified APK built from the release commit (capture_apk_artifact_id)")
+    elif (
+        artifact.artifact_type != "apk"
+        or build is None
+        or build.application_id != ctx.application.id
+        or build.status != "completed"
+    ):
+        missing.append("The selected capture artifact is not a completed APK of this application")
+    elif build.commit_sha != ctx.run.commit_sha:
+        missing.append("The selected APK was not built from the release commit")
+    elif not (artifact.validation or {}).get("application_id"):
+        missing.append("The selected APK has no independently validated package identity")
+    serial = options.get("capture_device_serial")
+    if not serial:
+        missing.append("Select an online emulator or device (capture_device_serial)")
+    elif readiness.get("adb_path") and not any(
+        item.get("serial") == serial for item in readiness.get("devices", [])
+    ):
+        missing.append("The selected device is not online")
+    scenario = ctx.db.get(ScreenshotScenario, options.get("capture_scenario_id") or "")
+    if scenario is None or scenario.application_id != ctx.application.id:
+        missing.append("Select an inspected screenshot scenario for this application (capture_scenario_id)")
+    return missing
+
+
 def capture_gameplay(ctx: StepContext) -> StepOutcome:
-    if ctx.simulated:
-        reason = "No emulator or device in simulation; generated canvases are not gameplay"
-    elif not shutil.which("adb"):
-        reason = "ADB is unavailable on the backend host"
-    else:
-        reason = (
-            "Gameplay capture needs a validated APK, an explicit device and an inspected "
-            "scenario; run it from the Creative assets workspace"
+    from backend.database.models import CaptureJob
+
+    if ctx.options.get("gameplay_capture", "skip") != "required":
+        return StepOutcome(
+            "skipped",
+            summary={
+                "skipped": True,
+                "reason": "Gameplay capture was not requested; no gameplay screenshots are claimed",
+                "gameplay_screenshots": 0,
+            },
         )
-    return StepOutcome("skipped", summary={"skipped": True, "reason": reason})
+    if ctx.step.external_id:
+        job = ctx.db.get(CaptureJob, ctx.step.external_id)
+        if job and job.status in {"queued", "running"}:
+            return StepOutcome(
+                "waiting_external",
+                waiting_reason=f"Capture job {job.id[:8]} is {job.status} on the selected device",
+                external=("capture_job", job.id),
+            )
+        if job and job.status == "completed":
+            captures = [
+                asset
+                for asset in ctx.db.scalars(
+                    select(AssetVersion).where(
+                        AssetVersion.application_id == ctx.application.id,
+                        AssetVersion.kind == "actual-gameplay-capture",
+                    )
+                )
+                if (asset.provenance or {}).get("capture_id") == job.id
+            ]
+            if not captures:
+                return waiting_input("The capture finished without any verified gameplay screenshot")
+            return StepOutcome(
+                "completed",
+                summary={"capture_job_id": job.id, "gameplay_screenshots": len(captures)},
+                outputs=[
+                    OutputRef(
+                        "gameplay_capture",
+                        asset.id,
+                        sha256=asset.sha256,
+                        commit_sha=job.source_commit_sha,
+                        details={"kind": "actual-gameplay-capture", "capture_id": job.id},
+                    )
+                    for asset in captures
+                ],
+            )
+        return StepOutcome(
+            "failed",
+            error_code=(job.error_code if job else None) or "capture_failed",
+            error_message="Gameplay capture did not complete; inspect the device and retry",
+        )
+    missing = _capture_missing(ctx)
+    if missing:
+        return waiting_input("Gameplay capture prerequisites are missing", missing)
+    from backend.api.routes import run_screenshot_capture
+
+    try:
+        result = run_screenshot_capture(
+            ctx.application.id,
+            {
+                "scenario_id": ctx.options["capture_scenario_id"],
+                "artifact_id": ctx.options["capture_apk_artifact_id"],
+                "device_serial": ctx.options["capture_device_serial"],
+                "confirm_physical_device": bool(ctx.options.get("confirm_physical_device")),
+            },
+            ctx.db,
+            ctx.actor,
+        )
+    except HTTPException as exc:
+        return from_http_error(exc, "Gameplay capture could not be queued")
+    return StepOutcome(
+        "waiting_external",
+        waiting_reason="Capture queued in the persistent capture worker",
+        external=("capture_job", result["id"]),
+    )
 
 
 def generate_creative_assets(ctx: StepContext) -> StepOutcome:
@@ -813,7 +923,12 @@ def generate_creative_assets(ctx: StepContext) -> StepOutcome:
         try:
             result = generate_creative_asset(
                 ctx.application.id,
-                {"kind": kind, "template": template, "title": str(title)[:80]},
+                {
+                    "kind": kind,
+                    "template": template,
+                    "title": str(title)[:80],
+                    "release_binding": {"run_id": ctx.run.id, "commit_sha": ctx.run.commit_sha},
+                },
                 ctx.db,
                 ctx.actor,
             )
@@ -824,7 +939,12 @@ def generate_creative_assets(ctx: StepContext) -> StepOutcome:
                 "asset_version",
                 result["id"],
                 sha256=result["sha256"],
-                details={"kind": kind, "template": template, "generated": "deterministic-local-render"},
+                details={
+                    "kind": kind,
+                    "template": template,
+                    "origin": "generated-marketing-graphic",
+                    "release_commit": ctx.run.commit_sha,
+                },
             )
         )
     return StepOutcome("completed", summary={"assets": len(outputs), "template": template}, outputs=outputs)
@@ -832,7 +952,10 @@ def generate_creative_assets(ctx: StepContext) -> StepOutcome:
 
 def approve_creative_assets(ctx: StepContext) -> StepOutcome:
     needs, outputs = [], []
-    for ref in ctx.refs("generate_creative_assets", "asset_version"):
+    candidates = ctx.refs("generate_creative_assets", "asset_version") + ctx.refs(
+        "capture_gameplay", "gameplay_capture"
+    )
+    for ref in candidates:
         asset = ctx.db.get(AssetVersion, ref.ref_id)
         approval = ctx.db.scalar(select(AssetApproval).where(AssetApproval.asset_version_id == ref.ref_id))
         errors = ctx.db.scalar(
@@ -879,6 +1002,9 @@ def revalidate_assets(ctx: StepContext) -> str | None:
         asset = ctx.db.get(AssetVersion, ref.ref_id)
         if not asset or asset.approved_sha256 != ref.sha256 or asset.sha256 != ref.sha256:
             return "A creative asset approval no longer matches its checksum"
+        binding = (asset.provenance or {}).get("release_binding") or {}
+        if binding.get("commit_sha") not in (None, ctx.run.commit_sha):
+            return "A creative asset is bound to a different release commit"
     return None
 
 
@@ -904,9 +1030,16 @@ def generate_listing(ctx: StepContext) -> StepOutcome:
             )
     else:
         estimate = agent("store_listing").estimate(ctx.options)
+        input_fingerprint, profile_commit = _listing_inputs(ctx)
+        if profile_commit != ctx.run.commit_sha:
+            return waiting_input(
+                "The game profile is not bound to the run commit; review the profile before paid generation"
+            )
         needs = []
         for locale in locales:
-            reservation = _cost_reservation(ctx, f"listing:{locale}", estimate["per_operation_usd"])
+            reservation = _cost_reservation(
+                ctx, locale, estimate["per_operation_usd"], input_fingerprint
+            )
             needs.append(
                 ApprovalNeed(
                     kind="ai_generation_cost",
@@ -919,7 +1052,14 @@ def generate_listing(ctx: StepContext) -> StepOutcome:
                     ),
                     delegated=False,
                     satisfied=reservation.state in {"authorized", "settled"},
-                    details={"estimate": estimate, "locale": locale},
+                    details={
+                        "estimate": estimate,
+                        "locale": locale,
+                        "commit_sha": reservation.commit_sha,
+                        "model": reservation.model,
+                        "input_fingerprint": reservation.input_fingerprint,
+                        "max_cost_usd": reservation.max_cost_usd,
+                    },
                 )
             )
         ctx.db.commit()
@@ -953,7 +1093,7 @@ def generate_listing(ctx: StepContext) -> StepOutcome:
                 error_message="The generated listing is bound to a different analyzed commit",
             )
         if settings.ai_mode != "mock":
-            _settle_cost(ctx, f"listing:{locale}", result.get("job", {}).get("id"))
+            _settle_cost(ctx, locale, input_fingerprint, result.get("job", {}).get("id"))
         outputs.append(
             OutputRef(
                 "listing_version",
@@ -979,7 +1119,32 @@ def budget_remaining(db: Session) -> float:
     return round(float(settings.ai_monthly_budget_usd) - used, 6)
 
 
-def _cost_reservation(ctx: StepContext, operation: str, estimate: float) -> OrchestrationCostReservation:
+def _listing_inputs(ctx: StepContext) -> tuple[str, str | None]:
+    """Fingerprint of the exact confirmed facts the paid generation will send."""
+    from backend.api.routes import _ensure_game_profile
+    from backend.listings import confirmed_facts
+
+    profile = _ensure_game_profile(ctx.db, ctx.application)
+    ctx.db.commit()
+    facts = confirmed_facts(profile.facts)
+    digest = hashlib.sha256(
+        json.dumps({"facts": facts, "commit": profile.source_commit_sha}, sort_keys=True).encode()
+    ).hexdigest()
+    return digest, profile.source_commit_sha
+
+
+def _operation_key(locale: str, commit: str, input_fingerprint: str) -> str:
+    """One authorization per locale, commit, inputs, provider/model and cost ceiling."""
+    scope = hashlib.sha256(
+        f"{settings.ai_mode}|{settings.openai_model}|{float(settings.ai_max_generation_cost_usd):.6f}".encode()
+    ).hexdigest()
+    return f"listing:{locale}:{commit[:12]}:{input_fingerprint[:12]}:{scope[:12]}"
+
+
+def _cost_reservation(
+    ctx: StepContext, locale: str, estimate: float, input_fingerprint: str
+) -> OrchestrationCostReservation:
+    operation = _operation_key(locale, ctx.run.commit_sha, input_fingerprint)
     row = ctx.db.scalar(
         select(OrchestrationCostReservation).where(
             OrchestrationCostReservation.step_id == ctx.step.id,
@@ -995,23 +1160,42 @@ def _cost_reservation(ctx: StepContext, operation: str, estimate: float) -> Orch
             provider=settings.ai_mode,
             model=settings.openai_model or "unconfigured",
             estimated_usd=round(float(estimate), 6),
+            max_cost_usd=round(float(settings.ai_max_generation_cost_usd), 6),
+            commit_sha=ctx.run.commit_sha,
+            input_fingerprint=input_fingerprint,
         )
         ctx.db.add(row)
         ctx.db.flush()
     return row
 
 
-def _cost_fingerprint(row: OrchestrationCostReservation) -> str:
+def cost_fingerprint(row: OrchestrationCostReservation) -> str:
     return hashlib.sha256(
-        f"{row.id}|{row.provider}|{row.model}|{row.estimated_usd:.6f}".encode()
+        "|".join(
+            [
+                row.id,
+                row.provider,
+                row.model,
+                f"{row.estimated_usd:.6f}",
+                f"{(row.max_cost_usd or 0):.6f}",
+                row.commit_sha or "",
+                row.input_fingerprint or "",
+            ]
+        ).encode()
     ).hexdigest()
 
 
-def _settle_cost(ctx: StepContext, operation: str, generation_job_id: str | None) -> None:
+_cost_fingerprint = cost_fingerprint
+
+
+def _settle_cost(
+    ctx: StepContext, locale: str, input_fingerprint: str, generation_job_id: str | None
+) -> None:
     row = ctx.db.scalar(
         select(OrchestrationCostReservation).where(
             OrchestrationCostReservation.step_id == ctx.step.id,
-            OrchestrationCostReservation.operation_key == operation,
+            OrchestrationCostReservation.operation_key
+            == _operation_key(locale, ctx.run.commit_sha, input_fingerprint),
         )
     )
     if row is None:
@@ -1354,6 +1538,7 @@ def assemble_release_manifest(ctx: StepContext) -> StepOutcome:
                 artifact_id=artifact.ref_id,
                 analysis_report_id=analysis.ref_id,
                 listing_version_id=listings[0].ref_id,
+                additional_listing_version_ids=[ref.ref_id for ref in listings[1:]],
                 compliance_report_id=compliance.ref_id,
                 creative_asset_ids=[ref.ref_id for ref in assets],
                 track=track,

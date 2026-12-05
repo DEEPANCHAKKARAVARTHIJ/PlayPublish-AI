@@ -120,6 +120,8 @@ class ManifestRequest(BaseModel):
     artifact_id: str = Field(min_length=1, max_length=36)
     analysis_report_id: str = Field(min_length=1, max_length=36)
     listing_version_id: str = Field(min_length=1, max_length=36)
+    # Additional approved localized listing versions (one per locale) for the same commit.
+    additional_listing_version_ids: list[str] = Field(default_factory=list, max_length=20)
     compliance_report_id: str = Field(min_length=1, max_length=36)
     creative_asset_ids: list[str] = Field(default_factory=list, max_length=30)
     track: str = Field(min_length=1, max_length=120)
@@ -444,7 +446,7 @@ def _approval_preview(
         if (
             not row
             or row.edit_session_id != edit_session_id
-            or row.listing_version_id != manifest.listing_version_id
+            or row.listing_version_id not in _manifest_listing_ids(manifest)
         ):
             raise HTTPException(
                 status_code=409, detail="A matching exact before/after listing preview is required"
@@ -573,6 +575,7 @@ def _fresh_manifest(db: Session, manifest: ReleaseManifest, mode: str) -> dict:
         artifact_id=manifest.artifact_id,
         analysis_report_id=manifest.analysis_report_id,
         listing_version_id=manifest.listing_version_id,
+        additional_listing_version_ids=_additional_listing_ids(manifest),
         compliance_report_id=manifest.compliance_report_id,
         creative_asset_ids=list(manifest.creative_asset_ids or []),
         track=manifest.track,
@@ -865,9 +868,60 @@ def _listed_field(summary: dict, field: str) -> object:
     return None
 
 
+def _manifest_listing_ids(manifest: ReleaseManifest) -> set[str]:
+    ids = {item["id"] for item in (manifest.manifest or {}).get("listing_versions", [])}
+    return ids | {manifest.listing_version_id}
+
+
+def _additional_listing_ids(manifest: ReleaseManifest) -> list[str]:
+    return sorted(_manifest_listing_ids(manifest) - {manifest.listing_version_id})
+
+
+def _approved_localized_listings(
+    db: Session, app: Application, primary: StoreListingVersion, payload: ManifestRequest
+) -> list[StoreListingVersion]:
+    """Validate extra localized versions with the same gates as the primary listing."""
+    locales = {primary.locale}
+    selected = []
+    for version_id in payload.additional_listing_version_ids:
+        version = db.get(StoreListingVersion, version_id)
+        approval = (
+            db.scalar(select(StoreListingApproval).where(StoreListingApproval.version_id == version.id))
+            if version
+            else None
+        )
+        if (
+            not version
+            or version.application_id != app.id
+            or version.source_commit_sha != primary.source_commit_sha
+            or version.analysis_report_id != primary.analysis_report_id
+            or not version.approved_at
+            or not version.provenance_verified
+            or not approval
+            or approval.content_sha256 != version.content_sha256
+            or _canonical(version.content) != version.content_sha256
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Every localized listing must be an approved, checksum-bound version of the same commit",
+            )
+        if version.locale in locales:
+            raise HTTPException(
+                status_code=409, detail="Release manifests allow one approved listing version per locale"
+            )
+        locales.add(version.locale)
+        selected.append(version)
+    return selected
+
+
 def _manifest_ready(
     db: Session, app: Application, payload: ManifestRequest, mode: str
 ) -> tuple[dict, list[AssetVersion]]:
+    if app.simulated:
+        raise HTTPException(
+            status_code=409,
+            detail="Simulated applications can never produce a release manifest",
+        )
     artifact = db.get(BuildArtifact, payload.artifact_id)
     analysis = db.get(AnalysisReport, payload.analysis_report_id)
     listing = db.get(StoreListingVersion, payload.listing_version_id)
@@ -934,6 +988,7 @@ def _manifest_ready(
         raise HTTPException(
             status_code=409, detail="Approved listing content checksum is stale or invalid"
         )
+    listing_versions = [listing, *_approved_localized_listings(db, app, listing, payload)]
     compliance_approval = db.scalar(
         select(ComplianceApproval).where(ComplianceApproval.report_id == compliance.id)
     )
@@ -1103,6 +1158,12 @@ def _manifest_ready(
                 status_code=409,
                 detail="Selected creative asset has unresolved technical validation errors",
             )
+        binding = (asset.provenance or {}).get("release_binding") or {}
+        if binding and binding.get("commit_sha") not in (None, analysis.commit_sha):
+            raise HTTPException(
+                status_code=409,
+                detail="Creative asset is bound to a different release commit",
+            )
         if (
             asset.kind == "actual-gameplay-capture"
             and asset.provenance.get("source_commit_sha") != analysis.commit_sha
@@ -1194,6 +1255,10 @@ def _manifest_ready(
         },
         "listing_version_id": listing.id,
         "listing_content_sha256": listing.content_sha256,
+        "listing_versions": [
+            {"id": item.id, "locale": item.locale, "content_sha256": item.content_sha256}
+            for item in sorted(listing_versions, key=lambda row: row.locale)
+        ],
         "approved_creative_assets": [
             {"id": item.id, "sha256": item.sha256, "kind": item.kind} for item in selected_assets
         ],
@@ -1210,7 +1275,9 @@ def _manifest_ready(
         "excluded_operations": excluded,
         "track": payload.track,
         "release_notes": payload.release_notes,
-        "required_listing_locales": sorted({listing.locale, *payload.release_notes.keys()}),
+        "required_listing_locales": sorted(
+            {*(item.locale for item in listing_versions), *payload.release_notes.keys()}
+        ),
         "intended_status": payload.intended_status,
         "rollout_fraction": payload.rollout_fraction,
     }
@@ -2522,8 +2589,11 @@ def preview_listing_sync(
         raise HTTPException(
             status_code=409, detail="Create an edit before retrieving existing Play listing data"
         )
-    local = db.get(StoreListingVersion, manifest.listing_version_id)
-    if not local:
+    by_locale = {
+        item["locale"]: item["id"] for item in (manifest.manifest or {}).get("listing_versions", [])
+    }
+    local = db.get(StoreListingVersion, by_locale.get(locale, manifest.listing_version_id))
+    if not local or local.id not in _manifest_listing_ids(manifest):
         raise HTTPException(status_code=404, detail="Approved listing version is unavailable")
     if job.mode == "dry_run":
         before = {"mode": "dry_run", "message": "Existing listing was not queried"}
@@ -3221,7 +3291,7 @@ def execute_publishing_operation(db: Session, job: PublishingJob, manifest: Rele
             if (
                 not preview
                 or preview.edit_session_id != edit.id
-                or preview.listing_version_id != manifest.listing_version_id
+                or preview.listing_version_id not in _manifest_listing_ids(manifest)
             ):
                 raise GooglePlayError(
                     "preview_missing", "A matching listing diff preview is required."

@@ -3,6 +3,7 @@ import io
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import tempfile
@@ -107,6 +108,26 @@ from backend.security.secrets import redact_secrets
 from backend.settings import settings
 
 router = APIRouter()
+
+
+def real_evidence_filter(application: Application):
+    """Simulated fixture reports never become default evidence for real applications."""
+    from sqlalchemy import or_, true
+
+    if application.simulated:
+        return true()
+    marker = AnalysisReport.summary["simulated"]
+    return or_(marker.as_boolean().is_(None), marker.as_boolean().is_(False))
+
+
+def _real_application(db: Session, application_id: str) -> Application:
+    app = _application(db, application_id)
+    if app.simulated:
+        raise HTTPException(
+            status_code=409,
+            detail="Simulated applications are isolated from real repository, build and publishing services",
+        )
+    return app
 
 
 def _application(db: Session, application_id: str) -> Application:
@@ -219,6 +240,10 @@ def save_screenshot_scenario(application_id: str, payload: dict,
     scenario = ScreenshotScenario(application_id=application_id, name=name.strip(), actions=clean)
     db.add(scenario); db.commit(); db.refresh(scenario)
     return {"id": scenario.id, "name": scenario.name, "actions": scenario.actions}
+
+
+# Process-local secret proving a capture call came from the in-process worker; never exposed.
+CAPTURE_WORKER_TOKEN = secrets.token_hex(32)
 
 
 def detect_adb_devices() -> dict:
@@ -334,6 +359,16 @@ def generate_creative_asset(application_id: str, payload: dict,
     for color_key in ("background", "accent"):
         if payload.get(color_key) is not None and not isinstance(payload[color_key], str):
             raise HTTPException(status_code=422, detail="Colors must use #RRGGBB format")
+    binding = payload.get("release_binding")
+    if binding is not None and (
+        not isinstance(binding, dict)
+        or set(binding) != {"run_id", "commit_sha"}
+        or not isinstance(binding.get("run_id"), str)
+        or not re.fullmatch(r"[0-9a-f-]{36}", binding["run_id"])
+        or not isinstance(binding.get("commit_sha"), str)
+        or not re.fullmatch(r"[0-9a-f]{40}", binding["commit_sha"])
+    ):
+        raise HTTPException(status_code=422, detail="Release binding needs a workflow run id and exact commit")
     source = None
     source_id = payload.get("source_asset_id")
     if source_id:
@@ -353,11 +388,18 @@ def generate_creative_asset(application_id: str, payload: dict,
         validation = verify_asset(output, kind)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if binding:
+        digest = checksum(output)
+        for existing in db.scalars(select(AssetVersion).where(
+                AssetVersion.application_id == application_id, AssetVersion.sha256 == digest)):
+            if (existing.provenance or {}).get("release_binding") == binding:
+                return {**_asset_json(existing, db), "validation": validation}
     record_json = _persist_asset(db, application_id, kind, output,
         {"origin": "deterministic-local-render", "template": template, "source_asset_id": source_id,
          "source_provenance": (source_record.provenance if source_id else None),
          "caption_locale": locale, "font_scale": font_scale,
-         "licensed_font_configured": bool(settings.creative_font_path), "capture_type": "marketing-design-only"})
+         "licensed_font_configured": bool(settings.creative_font_path), "capture_type": "marketing-design-only",
+         **({"release_binding": binding} if binding else {})}, preserve_provenance=bool(binding))
     record = db.get(AssetVersion, record_json["id"])
     for finding in validation["findings"]:
         db.add(AssetValidationFinding(asset_version_id=record.id, **finding))
@@ -440,6 +482,9 @@ def run_screenshot_capture(application_id: str, payload: dict,
     device_profile = {"id": emulator.id, "serial": serial, "profile": device["profile"], "disposable": device["disposable"],
                       "physical_device_confirmed": payload.get("confirm_physical_device") is True}
     internal_job_id = payload.get("_capture_job_id")
+    if any(str(key).startswith("_") for key in payload) and payload.get("_internal_token") != CAPTURE_WORKER_TOKEN:
+        # Worker-only fields are honoured only from the in-process capture worker.
+        raise HTTPException(status_code=422, detail="Unsupported capture fields")
     if internal_job_id:
         capture = db.scalar(select(CaptureJob).where(CaptureJob.id == internal_job_id,
             CaptureJob.application_id == application_id, CaptureJob.status == "running",
@@ -644,7 +689,9 @@ def create_application(
     db: Session = Depends(get_db),
     _: str = Depends(current_user),
 ) -> Application:
-    app = Application(name=payload.name, repository_url=str(payload.repository_url))
+    app = Application(
+        name=payload.name, repository_url=str(payload.repository_url), simulated=payload.simulated
+    )
     db.add(app)
     db.commit()
     db.refresh(app)
@@ -703,7 +750,7 @@ def dashboard_metrics(
 def validate_repository(
     application_id: str, db: Session = Depends(get_db), _: str = Depends(current_user)
 ) -> dict:
-    app = _application(db, application_id)
+    app = _real_application(db, application_id)
     owner, repo = configured_client().from_url(app.repository_url)
     try:
         item = configured_client().repository(owner, repo)
@@ -798,7 +845,7 @@ def start_analysis(
     db: Session = Depends(get_db),
     _: str = Depends(current_user),
 ) -> dict:
-    app = _application(db, application_id)
+    app = _real_application(db, application_id)
     connection = db.scalar(
         select(RepositoryConnection).where(RepositoryConnection.application_id == app.id)
     )
@@ -823,6 +870,7 @@ def start_analysis(
             AnalysisReport.application_id == app.id,
             AnalysisReport.commit_sha == sha,
             AnalysisReport.analyzer_version == ANALYZER_VERSION,
+            real_evidence_filter(app),
         )
         .order_by(AnalysisReport.created_at.desc())
     )
@@ -1309,7 +1357,7 @@ def start_build(
     db: Session = Depends(get_db),
     _: str = Depends(current_user),
 ) -> dict:
-    app = _application(db, application_id)
+    app = _real_application(db, application_id)
     connection = db.scalar(
         select(RepositoryConnection).where(RepositoryConnection.application_id == app.id)
     )
@@ -1380,6 +1428,7 @@ def start_build(
             AnalysisReport.application_id == app.id,
             AnalysisReport.commit_sha == sha,
             AnalysisReport.analyzer_version == ANALYZER_VERSION,
+            real_evidence_filter(app),
         )
         .order_by(AnalysisReport.created_at.desc())
     )
@@ -1821,7 +1870,7 @@ def _ensure_game_profile(db: Session, application: Application) -> GameProfile:
     profile = db.scalar(select(GameProfile).where(GameProfile.application_id == application.id))
     report = db.scalar(
         select(AnalysisReport)
-        .where(AnalysisReport.application_id == application.id)
+        .where(AnalysisReport.application_id == application.id, real_evidence_filter(application))
         .order_by(AnalysisReport.created_at.desc())
     )
     if profile is not None and profile.analysis_report_id == (report.id if report else None):

@@ -59,7 +59,9 @@ def process_queued_capture(factory: sessionmaker, worker_id: str | None = None) 
                    "confirm_physical_device": bool(row.device_profile.get("physical_device_confirmed")),
                    "_capture_job_id": job_id, "_capture_worker_id": worker_id}
     try:
-        from backend.api.routes import run_screenshot_capture
+        from backend.api.routes import CAPTURE_WORKER_TOKEN, run_screenshot_capture
+
+        payload["_internal_token"] = CAPTURE_WORKER_TOKEN
         with factory() as db:
             run_screenshot_capture(application_id, payload, db=db, _="capture-worker")
     except Exception:  # noqa: BLE001 - failure details from ADB and subprocess are not exposed

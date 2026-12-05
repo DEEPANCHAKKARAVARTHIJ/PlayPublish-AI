@@ -74,6 +74,13 @@ def local_repo(orch, monkeypatch):  # noqa: F811
     """Local-mode repository with a fake read-only GitHub client and no network access."""
     monkeypatch.setattr("backend.integrations.github.configured_client", lambda: FakeGitHub())
     monkeypatch.setattr("backend.api.routes.configured_client", lambda: FakeGitHub())
+    real = orch.client.post(
+        "/api/v1/applications",
+        headers=orch.headers,
+        json={"name": "Real Game", "repository_url": "https://github.com/example/real-game"},
+    ).json()
+    assert real["simulated"] is False
+    orch.app_id, orch.base = real["id"], f"/api/v1/applications/{real['id']}"
     with orch.factory() as db:
         connection = RepositoryConnection(
             application_id=orch.app_id, owner="example", repository="fixture",
@@ -483,7 +490,21 @@ def test_simulated_evidence_can_never_enter_a_release_manifest(orch):  # noqa: F
         },
     )
     assert response.status_code == 409
-    assert "Simulated workflow evidence" in response.json()["detail"]
+    assert "Simulated applications can never produce a release manifest" in response.json()["detail"]
+    # Defence in depth: even on a real application, simulated evidence is refused.
+    with env.factory() as db:
+        db.get(Application, env.app_id).simulated = False
+        db.commit()
+    again = env.client.post(
+        f"{env.base}/google-play/manifests",
+        headers=env.headers,
+        json={
+            "artifact_id": ids[0], "analysis_report_id": ids[1], "listing_version_id": ids[2],
+            "compliance_report_id": ids[3], "track": "internal",
+        },
+    )
+    assert again.status_code == 409
+    assert "Simulated workflow evidence" in again.json()["detail"]
 
 
 def test_resources_endpoint_reports_limits_and_usage(orch):  # noqa: F811

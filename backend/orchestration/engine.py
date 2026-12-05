@@ -29,6 +29,8 @@ from backend.database.models import (
     AnalysisJob,
     Application,
     BuildJob,
+    CaptureDeviceLease,
+    CaptureJob,
     OrchestrationAgentExecution,
     OrchestrationApprovalRequest,
     OrchestrationArtifactRef,
@@ -36,6 +38,7 @@ from backend.database.models import (
     OrchestrationCostReservation,
     OrchestrationDefinition,
     OrchestrationEvent,
+    OrchestrationResourceLock,
     OrchestrationRun,
     OrchestrationStep,
     OrchestrationStepDependency,
@@ -56,6 +59,8 @@ POLLED_STEP_STATES = (
     "unknown_external_outcome",
 )
 FINAL_STEP_STATES = {"completed", "skipped", "failed", "cancelled"}
+JOB_MODELS = {"analysis_job": AnalysisJob, "build_job": BuildJob, "capture_job": CaptureJob}
+ACTIVE_JOB_STATES = ("queued", "running")
 
 
 def _aware(value: datetime | None) -> datetime | None:
@@ -145,6 +150,19 @@ class OrchestrationEngine:
         application = db.get(Application, application_id)
         if application is None:
             raise HTTPException(status_code=404, detail="Application not found")
+        if (execution_mode == "simulated") != bool(application.simulated):
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "Simulated workflows run only for simulated applications, and simulated "
+                    "applications run only simulated workflows"
+                ),
+            )
+        if execution_mode == "simulated" and options.get("gameplay_capture") == "required":
+            raise HTTPException(
+                status_code=422,
+                detail="Gameplay capture needs a real APK and device; it cannot be simulated",
+            )
         snapshot = {
             "template_key": template_key,
             "template_version": TEMPLATE_VERSION,
@@ -155,6 +173,7 @@ class OrchestrationEngine:
                 "name": application.name,
                 "package_name": application.package_name,
                 "repository_url": application.repository_url,
+                "simulated": bool(application.simulated),
             },
         }
         fingerprint = canonical_hash(snapshot)
@@ -323,6 +342,14 @@ class OrchestrationEngine:
             if step.state == "unknown_external_outcome":
                 # Never discard an unresolved external outcome; it still needs reconciliation.
                 continue
+            job_active = self._job_active(db, step.external_kind, step.external_id)
+            if step.external_id:
+                self._record_job_ref(db, run, step, step.external_kind, step.external_id)
+                if job_active:
+                    # The old job belongs to stale inputs: ask it to stop, and keep its
+                    # resource slot until it reaches a terminal state or the slot expires.
+                    self._propagate_cancel(db, step)
+                    job_active = self._job_active(db, step.external_kind, step.external_id)
             step.state = "waiting_dependencies"
             step.invalidated_at, step.invalidation_reason = now, reason[:300]
             step.output_summary, step.output_fingerprint = None, None
@@ -333,7 +360,10 @@ class OrchestrationEngine:
             step.worker_id, step.lease_expires_at = None, None
             step.lease_generation += 1
             step.max_attempts = step.attempt_count + AGENTS[step.agent_key].retry.max_attempts
-            step_handlers.release_slots(db, step.id)
+            if job_active:
+                self._drain_slots(db, step.id)
+            else:
+                step_handlers.release_slots(db, step.id)
             db.execute(
                 update(OrchestrationArtifactRef)
                 .where(
@@ -341,6 +371,14 @@ class OrchestrationEngine:
                     OrchestrationArtifactRef.valid.is_(True),
                 )
                 .values(valid=False, invalidation_reason=reason[:300])
+            )
+            db.execute(
+                update(OrchestrationCostReservation)
+                .where(
+                    OrchestrationCostReservation.step_id == step.id,
+                    OrchestrationCostReservation.state.in_(("requested", "authorized")),
+                )
+                .values(state="released")
             )
             db.execute(
                 update(OrchestrationApprovalRequest)
@@ -400,13 +438,16 @@ class OrchestrationEngine:
             if run is None or run.state in TERMINAL_RUN_STATES:
                 return
             now = utc_now()
+            if not run.cancel_requested and _aware(run.deadline_at) <= now:
+                run.cancel_requested, run.error_code = True, "run_deadline_exceeded"
             if run.cancel_requested:
-                self._cancel(db, run, "Cancelled by developer")
-                db.commit()
-                return
-            if _aware(run.deadline_at) <= now:
-                self._cancel(db, run, "Workflow deadline exceeded", final_state="failed")
-                run.error_code = "run_deadline_exceeded"
+                deadline = run.error_code == "run_deadline_exceeded"
+                self._cancel(
+                    db,
+                    run,
+                    "Workflow deadline exceeded" if deadline else "Cancelled by developer",
+                    final_state="failed" if deadline else "cancelled",
+                )
                 db.commit()
                 return
             if run.started_at is None:
@@ -524,11 +565,25 @@ class OrchestrationEngine:
     def _cancel(
         self, db: Session, run: OrchestrationRun, reason: str, *, final_state: str = "cancelled"
     ) -> None:
+        """Cancel every step; steps with live service jobs wait until those jobs stop."""
         now = utc_now()
+        waiting = 0
         for step in db.scalars(select(OrchestrationStep).where(OrchestrationStep.run_id == run.id)):
             if step.state in FINAL_STEP_STATES or step.state == "unknown_external_outcome":
                 continue
             self._propagate_cancel(db, step)
+            if self._job_active(db, step.external_kind, step.external_id):
+                if step.state != "cancelling":
+                    step.state = "cancelling"
+                    step.waiting_reason = "Waiting for the underlying job to stop before releasing resources"
+                    step.worker_id, step.lease_expires_at = None, None
+                    step.lease_generation += 1
+                    step_handlers.release_slots(db, step.id, "step_slot")
+                    self._event(db, run.id, step.id, "step_cancelling", f"{step.name}: stopping underlying job")
+                waiting += 1
+                continue
+            if step.external_id:
+                self._record_job_ref(db, run, step, step.external_kind, step.external_id)
             step.state, step.waiting_reason = "cancelled", reason[:500]
             step.worker_id, step.lease_expires_at = None, None
             step.lease_generation += 1
@@ -549,8 +604,60 @@ class OrchestrationEngine:
             )
             .values(state="released")
         )
+        if waiting:
+            run.progress = f"Cancelling: waiting for {waiting} underlying job(s) to stop"
+            return
         run.state, run.completed_at, run.progress = final_state, now, reason
         self._event(db, run.id, None, "run_cancelled", reason)
+
+    @staticmethod
+    def _job_active(db: Session, kind: str | None, job_id: str | None) -> bool:
+        model = JOB_MODELS.get(kind or "")
+        row = db.get(model, job_id) if model is not None and job_id else None
+        if row is not None:
+            db.refresh(row)
+        return bool(row and row.status in ACTIVE_JOB_STATES)
+
+    @staticmethod
+    def _record_job_ref(db: Session, run: OrchestrationRun, step: OrchestrationStep, kind: str, job_id: str) -> None:
+        """Keep a permanent reference to every underlying service job a step used."""
+        exists = db.scalar(
+            select(OrchestrationArtifactRef.id).where(
+                OrchestrationArtifactRef.step_id == step.id,
+                OrchestrationArtifactRef.direction == "job",
+                OrchestrationArtifactRef.ref_id == job_id,
+            )
+        )
+        if exists:
+            return
+        model = JOB_MODELS.get(kind)
+        row = db.get(model, job_id) if model is not None else None
+        db.add(
+            OrchestrationArtifactRef(
+                run_id=run.id,
+                step_id=step.id,
+                application_id=run.application_id,
+                direction="job",
+                ref_kind=kind,
+                ref_id=job_id,
+                commit_sha=getattr(row, "commit_sha", None) or getattr(row, "source_commit_sha", None),
+                simulated=run.simulated,
+                details={"status_at_record": getattr(row, "status", None)},
+            )
+        )
+
+    @staticmethod
+    def _drain_slots(db: Session, step_id: str) -> None:
+        """Keep resource slots held by a step whose job is still stopping, with a safety expiry."""
+        expiry = utc_now() + timedelta(seconds=settings.build_timeout_seconds + 300)
+        for row in db.scalars(
+            select(OrchestrationResourceLock).where(
+                OrchestrationResourceLock.owner_step_id == step_id,
+                OrchestrationResourceLock.resource_kind != "step_slot",
+            )
+        ):
+            row.expires_at = expiry
+        step_handlers.release_slots(db, step_id, "step_slot")
 
     @staticmethod
     def _propagate_cancel(db: Session, step: OrchestrationStep) -> None:
@@ -576,6 +683,22 @@ class OrchestrationEngine:
                 .where(BuildJob.id == step.external_id, BuildJob.status == "queued")
                 .values(status="cancelled", progress="Cancelled by workflow")
             )
+        if step.external_kind == "capture_job" and step.external_id:
+            db.execute(
+                update(CaptureJob)
+                .where(CaptureJob.id == step.external_id, CaptureJob.status == "running")
+                .values(cancel_requested=True)
+            )
+            cancelled = db.execute(
+                update(CaptureJob)
+                .where(CaptureJob.id == step.external_id, CaptureJob.status == "queued")
+                .values(status="cancelled", error_code="cancelled_by_workflow")
+            ).rowcount
+            if cancelled:
+                for lease in db.scalars(
+                    select(CaptureDeviceLease).where(CaptureDeviceLease.capture_job_id == step.external_id)
+                ):
+                    db.delete(lease)
 
     # ------------------------------------------------------------------ recovery
 
@@ -583,32 +706,54 @@ class OrchestrationEngine:
         now = utc_now()
         recovered = 0
         with self.factory() as db:
-            for step in db.scalars(
-                select(OrchestrationStep).where(
-                    OrchestrationStep.state == "running",
-                    OrchestrationStep.lease_expires_at < now,
+            candidates = list(
+                db.scalars(
+                    select(OrchestrationStep).where(
+                        OrchestrationStep.state == "running",
+                        OrchestrationStep.lease_expires_at < now,
+                    )
                 )
-            ):
+            )
+            for step in candidates:
+                spec = AGENTS[step.agent_key]
+                if spec.external_mutation:
+                    values, outcome = {"state": "unknown_external_outcome", "error_code": "worker_lost_during_external_mutation"}, "unknown"
+                elif step.attempt_count < step.max_attempts:
+                    values = {
+                        "state": "queued",
+                        "next_attempt_at": now + timedelta(seconds=spec.retry.delay(step.attempt_count)),
+                    }
+                    outcome = "lease_expired_retry_scheduled"
+                else:
+                    values, outcome = {"state": "failed", "error_code": "worker_lease_expired"}, "lease_expired"
+                # Conditional on the exact lease generation: a worker that is concurrently
+                # recording its result (and holds the row) wins, and this recovery is skipped.
+                changed = db.execute(
+                    update(OrchestrationStep)
+                    .where(
+                        OrchestrationStep.id == step.id,
+                        OrchestrationStep.state == "running",
+                        OrchestrationStep.lease_generation == step.lease_generation,
+                        OrchestrationStep.lease_expires_at < now,
+                    )
+                    .values(
+                        lease_generation=step.lease_generation + 1,
+                        worker_id=None,
+                        lease_expires_at=None,
+                        updated_at=now,
+                        **values,
+                    )
+                    .execution_options(synchronize_session=False)
+                ).rowcount
+                if changed != 1:
+                    continue
+                step_handlers.release_slots(db, step.id, "step_slot")
                 execution = db.scalar(
                     select(OrchestrationAgentExecution).where(
                         OrchestrationAgentExecution.step_id == step.id,
                         OrchestrationAgentExecution.attempt_number == step.attempt_count,
                     )
                 )
-                spec = AGENTS[step.agent_key]
-                step.lease_generation += 1
-                step.worker_id, step.lease_expires_at = None, None
-                if spec.external_mutation:
-                    step.state = "unknown_external_outcome"
-                    step.error_code = "worker_lost_during_external_mutation"
-                    outcome = "unknown"
-                elif step.attempt_count < step.max_attempts:
-                    step.state = "queued"
-                    step.next_attempt_at = now + timedelta(seconds=spec.retry.delay(step.attempt_count))
-                    outcome = "lease_expired_retry_scheduled"
-                else:
-                    step.state, step.error_code = "failed", "worker_lease_expired"
-                    outcome = "lease_expired"
                 if execution and execution.finished_at is None:
                     execution.outcome, execution.finished_at = outcome, now
                     execution.error_code = "worker_lease_expired"
@@ -658,6 +803,13 @@ class OrchestrationEngine:
         generation = step.lease_generation + 1
         lease = timedelta(seconds=settings.orchestration_step_lease_seconds)
         with self.factory() as db:
+            # Concurrency limit: one atomic slot row per allowed concurrent step.
+            slot = step_handlers.acquire_slot(
+                db, "step_slot", settings.orchestration_max_concurrent_steps, step.run_id, step.id
+            )
+            if slot is None:
+                db.rollback()
+                return None
             changed = db.execute(
                 update(OrchestrationStep)
                 .where(
@@ -709,24 +861,31 @@ class OrchestrationEngine:
     def _heartbeat(self, step_id: str, generation: int, stop: threading.Event) -> None:
         interval = max(settings.orchestration_step_lease_seconds / 3, 1)
         while not stop.wait(interval):
-            with self.factory() as db:
-                changed = db.execute(
-                    update(OrchestrationStep)
-                    .where(
-                        OrchestrationStep.id == step_id,
-                        OrchestrationStep.lease_generation == generation,
-                        OrchestrationStep.worker_id == self.worker_id,
-                        OrchestrationStep.state == "running",
-                    )
-                    .values(
-                        heartbeat_at=utc_now(),
-                        lease_expires_at=utc_now()
-                        + timedelta(seconds=settings.orchestration_step_lease_seconds),
-                    )
-                ).rowcount
-                db.commit()
-                if changed != 1:
-                    return
+            try:
+                changed = self._beat(step_id, generation)
+            except Exception:  # noqa: BLE001, S112 - a missed beat is retried; the lease bounds staleness
+                continue
+            if changed != 1:
+                return
+
+    def _beat(self, step_id: str, generation: int) -> int:
+        with self.factory() as db:
+            changed = db.execute(
+                update(OrchestrationStep)
+                .where(
+                    OrchestrationStep.id == step_id,
+                    OrchestrationStep.lease_generation == generation,
+                    OrchestrationStep.worker_id == self.worker_id,
+                    OrchestrationStep.state == "running",
+                )
+                .values(
+                    heartbeat_at=utc_now(),
+                    lease_expires_at=utc_now()
+                    + timedelta(seconds=settings.orchestration_step_lease_seconds),
+                )
+            ).rowcount
+            db.commit()
+            return changed
 
     def execute_next(self) -> bool:
         with self.factory() as db:
@@ -794,13 +953,24 @@ class OrchestrationEngine:
     ) -> None:
         now = utc_now()
         with self.factory() as db:
+            # Seal: a conditional UPDATE on the exact lease takes the row for this transaction,
+            # so recovery or invalidation can never interleave with writing this result.
+            sealed = db.execute(
+                update(OrchestrationStep)
+                .where(
+                    OrchestrationStep.id == step_id,
+                    OrchestrationStep.lease_generation == generation,
+                    OrchestrationStep.worker_id == self.worker_id,
+                    OrchestrationStep.state == "running",
+                )
+                .values(updated_at=now)
+                .execution_options(synchronize_session=False)
+            ).rowcount
             step = db.get(OrchestrationStep, step_id)
-            if (
-                step is None
-                or step.lease_generation != generation
-                or step.worker_id != self.worker_id
-                or step.state != "running"
-            ):
+            if step is not None:
+                db.refresh(step)
+            if sealed != 1 or step is None:
+                step_handlers.release_slots(db, step_id, "step_slot")
                 if step is not None:
                     self._event(
                         db, step.run_id, step.id, "stale_result_discarded",
@@ -822,9 +992,13 @@ class OrchestrationEngine:
             step.waiting_reason = outcome.waiting_reason
             step.missing_inputs = outcome.missing_inputs or None
             if outcome.external:
+                if (step.external_kind, step.external_id) != tuple(outcome.external):
+                    self._record_job_ref(db, run, step, *outcome.external)
                 step.external_kind, step.external_id = outcome.external
             if outcome.release_resources or status in {"completed", "skipped", "failed"}:
                 step_handlers.release_slots(db, step.id)
+            else:
+                step_handlers.release_slots(db, step.id, "step_slot")
             execution_outcome = None
             if status in {"completed", "skipped"}:
                 db.execute(
@@ -832,6 +1006,7 @@ class OrchestrationEngine:
                     .where(
                         OrchestrationArtifactRef.step_id == step.id,
                         OrchestrationArtifactRef.valid.is_(True),
+                        OrchestrationArtifactRef.direction != "job",
                     )
                     .values(valid=False, invalidation_reason="Superseded by a newer step result")
                 )
