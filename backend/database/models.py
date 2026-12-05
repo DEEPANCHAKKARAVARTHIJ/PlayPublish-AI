@@ -339,7 +339,9 @@ class GameProfile(Base):
     source_commit_sha: Mapped[str | None] = mapped_column(String(40))
     analysis_report_id: Mapped[str | None] = mapped_column(ForeignKey("analysis_reports.id"))
     facts: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
 
 
 class ConfirmedApplicationFeature(Base):
@@ -368,8 +370,12 @@ class StoreListingDraft(Base):
     model: Mapped[str] = mapped_column(String(100), nullable=False)
     prompt_version: Mapped[str] = mapped_column(String(32), nullable=False)
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="draft")
-    next_version_number: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+    next_version_number: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default="1"
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
 
 
 class StoreListingVersion(Base):
@@ -440,7 +446,9 @@ class AIUsageRecord(Base):
     __tablename__ = "ai_usage_records"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
-    job_id: Mapped[str] = mapped_column(ForeignKey("ai_generation_jobs.id"), unique=True, nullable=False)
+    job_id: Mapped[str] = mapped_column(
+        ForeignKey("ai_generation_jobs.id"), unique=True, nullable=False
+    )
     month: Mapped[str] = mapped_column(String(7), nullable=False, index=True)
     model: Mapped[str] = mapped_column(String(100), nullable=False)
     input_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -457,7 +465,9 @@ class AIUsageMonth(Base):
     month: Mapped[str] = mapped_column(String(7), primary_key=True)
     reserved_usd: Mapped[float] = mapped_column(nullable=False, default=0.0)
     spent_usd: Mapped[float] = mapped_column(nullable=False, default=0.0)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
 
 
 class ListingValidationFinding(Base):
@@ -475,7 +485,9 @@ class StoreListingApproval(Base):
     __tablename__ = "store_listing_approvals"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
-    version_id: Mapped[str] = mapped_column(ForeignKey("store_listing_versions.id"), unique=True, nullable=False)
+    version_id: Mapped[str] = mapped_column(
+        ForeignKey("store_listing_versions.id"), unique=True, nullable=False
+    )
     approved_by: Mapped[str] = mapped_column(String(120), nullable=False)
     approved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     content_sha256: Mapped[str] = mapped_column(String(64), nullable=False, default="")
@@ -524,7 +536,9 @@ class CaptureDeviceLease(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
     device_serial: Mapped[str] = mapped_column(String(255), nullable=False)
-    capture_job_id: Mapped[str] = mapped_column(ForeignKey("capture_jobs.id"), nullable=False, unique=True)
+    capture_job_id: Mapped[str] = mapped_column(
+        ForeignKey("capture_jobs.id"), nullable=False, unique=True
+    )
     lease_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
@@ -604,7 +618,9 @@ class PolicySource(Base):
     url: Mapped[str] = mapped_column(String(1000), nullable=False)
     title: Mapped[str] = mapped_column(String(300), nullable=False)
     retrieved_date: Mapped[str | None] = mapped_column(String(10))
-    reference_status: Mapped[str] = mapped_column(String(32), nullable=False, default="referenced_only")
+    reference_status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="referenced_only"
+    )
     referenced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     policy_version: Mapped[str | None] = mapped_column(String(100))
     summary: Mapped[str] = mapped_column(Text, nullable=False)
@@ -617,7 +633,9 @@ class ComplianceChildRecord:
     payload: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="draft")
     updated_by: Mapped[str] = mapped_column(String(120), nullable=False)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
 
 
 class ComplianceEvidenceSnapshot(Base):
@@ -646,7 +664,9 @@ class ComplianceFindingRecord(Base):
 
 class DeveloperConfirmation(Base):
     __tablename__ = "developer_confirmations"
-    __table_args__ = (UniqueConstraint("report_id", "fact_key", name="uq_compliance_confirmation_fact"),)
+    __table_args__ = (
+        UniqueConstraint("report_id", "fact_key", name="uq_compliance_confirmation_fact"),
+    )
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
     report_id: Mapped[str] = mapped_column(ForeignKey("compliance_reports.id"), nullable=False)
     fact_key: Mapped[str] = mapped_column(String(120), nullable=False)
@@ -673,7 +693,9 @@ class DataSafetyDraft(Base, ComplianceChildRecord):
 
 class PrivacyPolicyVersion(Base, ComplianceChildRecord):
     __tablename__ = "privacy_policy_versions"
-    __table_args__ = (UniqueConstraint("report_id", "version_number", name="uq_privacy_policy_version"),)
+    __table_args__ = (
+        UniqueConstraint("report_id", "version_number", name="uq_privacy_policy_version"),
+    )
     report_id: Mapped[str] = mapped_column(ForeignKey("compliance_reports.id"), nullable=False)
     version_number: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     content_markdown: Mapped[str] = mapped_column(Text, nullable=False, default="")
@@ -706,7 +728,9 @@ class SdkDisclosureRecord(Base, ComplianceChildRecord):
 
 class DataCollectionDeclaration(Base, ComplianceChildRecord):
     __tablename__ = "data_collection_declarations"
-    __table_args__ = (UniqueConstraint("report_id", "data_category", name="uq_data_collection_declaration"),)
+    __table_args__ = (
+        UniqueConstraint("report_id", "data_category", name="uq_data_collection_declaration"),
+    )
     report_id: Mapped[str] = mapped_column(ForeignKey("compliance_reports.id"), nullable=False)
     data_category: Mapped[str] = mapped_column(String(100), nullable=False)
 
@@ -733,19 +757,29 @@ class GooglePlayConnection(Base):
     last_error_code: Mapped[str | None] = mapped_column(String(64))
     credential_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
 
 
 class ReleaseManifest(Base):
     __tablename__ = "release_manifests"
-    __table_args__ = (UniqueConstraint("application_id", "fingerprint", name="uq_release_manifest_fingerprint"),)
+    __table_args__ = (
+        UniqueConstraint("application_id", "fingerprint", name="uq_release_manifest_fingerprint"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
     application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
     artifact_id: Mapped[str] = mapped_column(ForeignKey("build_artifacts.id"), nullable=False)
-    analysis_report_id: Mapped[str] = mapped_column(ForeignKey("analysis_reports.id"), nullable=False)
-    listing_version_id: Mapped[str] = mapped_column(ForeignKey("store_listing_versions.id"), nullable=False)
-    compliance_report_id: Mapped[str] = mapped_column(ForeignKey("compliance_reports.id"), nullable=False)
+    analysis_report_id: Mapped[str] = mapped_column(
+        ForeignKey("analysis_reports.id"), nullable=False
+    )
+    listing_version_id: Mapped[str] = mapped_column(
+        ForeignKey("store_listing_versions.id"), nullable=False
+    )
+    compliance_report_id: Mapped[str] = mapped_column(
+        ForeignKey("compliance_reports.id"), nullable=False
+    )
     commit_sha: Mapped[str] = mapped_column(String(40), nullable=False)
     package_name: Mapped[str] = mapped_column(String(255), nullable=False)
     version_code: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -769,7 +803,11 @@ class ReleaseManifest(Base):
 
 class PublishingJob(Base):
     __tablename__ = "publishing_jobs"
-    __table_args__ = (UniqueConstraint("application_id", "idempotency_key", name="uq_publishing_job_app_idempotency"),)
+    __table_args__ = (
+        UniqueConstraint(
+            "application_id", "idempotency_key", name="uq_publishing_job_app_idempotency"
+        ),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
     application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
@@ -788,12 +826,16 @@ class PublishingJob(Base):
     cancel_requested: Mapped[bool] = mapped_column(default=False, nullable=False)
     error_code: Mapped[str | None] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
 
 
 class PlayEditSession(Base):
     __tablename__ = "play_edit_sessions"
-    __table_args__ = (UniqueConstraint("application_id", "edit_id", name="uq_play_edit_app_external_id"),)
+    __table_args__ = (
+        UniqueConstraint("application_id", "edit_id", name="uq_play_edit_app_external_id"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
     application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
@@ -813,10 +855,14 @@ class PlayEditSession(Base):
 
 class BundleUploadRecord(Base):
     __tablename__ = "bundle_upload_records"
-    __table_args__ = (UniqueConstraint("edit_session_id", "artifact_sha256", name="uq_bundle_upload_edit_sha"),)
+    __table_args__ = (
+        UniqueConstraint("edit_session_id", "artifact_sha256", name="uq_bundle_upload_edit_sha"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
-    edit_session_id: Mapped[str] = mapped_column(ForeignKey("play_edit_sessions.id"), nullable=False)
+    edit_session_id: Mapped[str] = mapped_column(
+        ForeignKey("play_edit_sessions.id"), nullable=False
+    )
     artifact_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     version_code: Mapped[int] = mapped_column(Integer, nullable=False)
     state: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
@@ -830,8 +876,12 @@ class ListingSyncRecord(Base):
     __tablename__ = "listing_sync_records"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
-    edit_session_id: Mapped[str] = mapped_column(ForeignKey("play_edit_sessions.id"), nullable=False)
-    listing_version_id: Mapped[str] = mapped_column(ForeignKey("store_listing_versions.id"), nullable=False)
+    edit_session_id: Mapped[str] = mapped_column(
+        ForeignKey("play_edit_sessions.id"), nullable=False
+    )
+    listing_version_id: Mapped[str] = mapped_column(
+        ForeignKey("store_listing_versions.id"), nullable=False
+    )
     locale: Mapped[str] = mapped_column(String(16), nullable=False)
     before_snapshot: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     after_snapshot: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
@@ -843,7 +893,9 @@ class ImageUploadRecord(Base):
     __tablename__ = "image_upload_records"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
-    edit_session_id: Mapped[str] = mapped_column(ForeignKey("play_edit_sessions.id"), nullable=False)
+    edit_session_id: Mapped[str] = mapped_column(
+        ForeignKey("play_edit_sessions.id"), nullable=False
+    )
     asset_version_id: Mapped[str] = mapped_column(ForeignKey("asset_versions.id"), nullable=False)
     locale: Mapped[str] = mapped_column(String(16), nullable=False)
     image_type: Mapped[str] = mapped_column(String(32), nullable=False)
@@ -860,7 +912,9 @@ class TrackSnapshot(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
     application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
-    edit_session_id: Mapped[str] = mapped_column(ForeignKey("play_edit_sessions.id"), nullable=False)
+    edit_session_id: Mapped[str] = mapped_column(
+        ForeignKey("play_edit_sessions.id"), nullable=False
+    )
     track_id: Mapped[str] = mapped_column(String(120), nullable=False)
     payload: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
@@ -868,7 +922,11 @@ class TrackSnapshot(Base):
 
 class PublishingApproval(Base):
     __tablename__ = "publishing_approvals"
-    __table_args__ = (UniqueConstraint("manifest_id", "action", "fingerprint", name="uq_publishing_approval_action_fingerprint"),)
+    __table_args__ = (
+        UniqueConstraint(
+            "manifest_id", "action", "fingerprint", name="uq_publishing_approval_action_fingerprint"
+        ),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
     application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
@@ -877,7 +935,9 @@ class PublishingApproval(Base):
     fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
     execution_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="mock")
     credential_identity_hash: Mapped[str | None] = mapped_column(String(64))
-    operation_payload_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    operation_payload_fingerprint: Mapped[str] = mapped_column(
+        String(64), nullable=False, default=""
+    )
     destination_track: Mapped[str] = mapped_column(String(80), nullable=False, default="")
     edit_session_id: Mapped[str | None] = mapped_column(String(36))
     preview_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False, default="")
@@ -890,7 +950,11 @@ class PublishingApproval(Base):
 
 class ExternalOperationAttempt(Base):
     __tablename__ = "external_operation_attempts"
-    __table_args__ = (UniqueConstraint("application_id", "idempotency_key", name="uq_external_operation_app_idempotency"),)
+    __table_args__ = (
+        UniqueConstraint(
+            "application_id", "idempotency_key", name="uq_external_operation_app_idempotency"
+        ),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
     application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
@@ -919,7 +983,13 @@ class SanitizedAuditLog(Base):
 
 class GooglePlayPackageLock(Base):
     __tablename__ = "google_play_package_locks"
-    __table_args__ = (UniqueConstraint("package_name", "credential_identity_hash", name="uq_google_play_package_credential_lock"),)
+    __table_args__ = (
+        UniqueConstraint(
+            "package_name",
+            "credential_identity_hash",
+            name="uq_google_play_package_credential_lock",
+        ),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
     package_name: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -928,5 +998,219 @@ class GooglePlayPackageLock(Base):
     state: Mapped[str] = mapped_column(String(24), nullable=False, default="held")
     lease_generation: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
 
+
+class PlayConsolePackageLease(Base):
+    """One package-wide lease shared by API and browser mutations."""
+
+    __tablename__ = "play_console_package_leases"
+    package_name: Mapped[str] = mapped_column(String(255), primary_key=True)
+    owner_kind: Mapped[str] = mapped_column(String(24), nullable=False)
+    owner_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    state: Mapped[str] = mapped_column(String(24), nullable=False, default="held")
+    account_identity_hash: Mapped[str | None] = mapped_column(String(64))
+    acquired_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
+
+
+class BrowserProfile(Base):
+    __tablename__ = "console_browser_profiles"
+    __table_args__ = (
+        UniqueConstraint("application_id", "name", name="uq_console_profile_app_name"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    profile_key: Mapped[str] = mapped_column(String(36), nullable=False, unique=True)
+    selected_account_label: Mapped[str] = mapped_column(String(100), nullable=False)
+    account_identity_hash: Mapped[str | None] = mapped_column(String(64))
+    created_by: Mapped[str] = mapped_column(String(120), nullable=False)
+    state: Mapped[str] = mapped_column(String(24), nullable=False, default="ready")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
+
+
+class BrowserSession(Base):
+    __tablename__ = "console_browser_sessions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
+    profile_id: Mapped[str] = mapped_column(
+        ForeignKey("console_browser_profiles.id"), nullable=False
+    )
+    package_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    execution_mode: Mapped[str] = mapped_column(String(16), nullable=False)
+    account_identity_hash: Mapped[str | None] = mapped_column(String(64))
+    state: Mapped[str] = mapped_column(String(32), nullable=False, default="queued")
+    browser_version: Mapped[str | None] = mapped_column(String(80))
+    current_origin: Mapped[str | None] = mapped_column(String(255))
+    worker_id: Mapped[str | None] = mapped_column(String(36))
+    lease_generation: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    deadline_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_health_check_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_error_code: Mapped[str | None] = mapped_column(String(64))
+    cancel_requested: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_by: Mapped[str] = mapped_column(String(120), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class BrowserJob(Base):
+    __tablename__ = "console_browser_jobs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
+    session_id: Mapped[str] = mapped_column(
+        ForeignKey("console_browser_sessions.id"), nullable=False
+    )
+    profile_id: Mapped[str] = mapped_column(
+        ForeignKey("console_browser_profiles.id"), nullable=False
+    )
+    manifest_id: Mapped[str | None] = mapped_column(ForeignKey("release_manifests.id"))
+    compliance_report_id: Mapped[str | None] = mapped_column(ForeignKey("compliance_reports.id"))
+    package_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    workflow_type: Mapped[str] = mapped_column(String(40), nullable=False)
+    execution_mode: Mapped[str] = mapped_column(String(16), nullable=False)
+    account_identity_hash: Mapped[str | None] = mapped_column(String(64))
+    action_plan: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    workflow_metadata: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    plan_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    next_action_index: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    state: Mapped[str] = mapped_column(String(32), nullable=False, default="prepared")
+    progress: Mapped[str] = mapped_column(String(500), nullable=False, default="Prepared locally")
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    worker_id: Mapped[str | None] = mapped_column(String(36))
+    lease_generation: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    deadline_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    cancel_requested: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    approved_by: Mapped[str | None] = mapped_column(String(120))
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    approval_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_by: Mapped[str] = mapped_column(String(120), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
+
+
+class BrowserActionAttempt(Base):
+    __tablename__ = "console_browser_action_attempts"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    job_id: Mapped[str] = mapped_column(ForeignKey("console_browser_jobs.id"), nullable=False)
+    action_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    action_type: Mapped[str] = mapped_column(String(40), nullable=False)
+    state: Mapped[str] = mapped_column(String(24), nullable=False)
+    summary: Mapped[str] = mapped_column(String(500), nullable=False)
+    evidence_id: Mapped[str | None] = mapped_column(String(36))
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class BrowserPageEvidence(Base):
+    __tablename__ = "console_browser_page_evidence"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
+    session_id: Mapped[str] = mapped_column(
+        ForeignKey("console_browser_sessions.id"), nullable=False
+    )
+    job_id: Mapped[str | None] = mapped_column(ForeignKey("console_browser_jobs.id"))
+    origin: Mapped[str] = mapped_column(String(255), nullable=False)
+    path: Mapped[str] = mapped_column(String(500), nullable=False)
+    title_redacted: Mapped[str] = mapped_column(String(300), nullable=False)
+    snapshot_redacted: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    screenshot_path: Mapped[str | None] = mapped_column(String(500))
+    screenshot_sha256: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class ManualInterventionRequest(Base):
+    __tablename__ = "console_manual_interventions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
+    session_id: Mapped[str] = mapped_column(
+        ForeignKey("console_browser_sessions.id"), nullable=False
+    )
+    job_id: Mapped[str | None] = mapped_column(ForeignKey("console_browser_jobs.id"))
+    intervention_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    message: Mapped[str] = mapped_column(String(500), nullable=False)
+    state: Mapped[str] = mapped_column(String(24), nullable=False, default="pending")
+    requested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    resolved_by: Mapped[str | None] = mapped_column(String(120))
+    decision: Mapped[str | None] = mapped_column(String(32))
+
+
+class BrowserApproval(Base):
+    __tablename__ = "console_browser_approvals"
+    __table_args__ = (
+        UniqueConstraint("job_id", "plan_fingerprint", name="uq_browser_approval_plan"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    job_id: Mapped[str] = mapped_column(ForeignKey("console_browser_jobs.id"), nullable=False)
+    manifest_id: Mapped[str | None] = mapped_column(ForeignKey("release_manifests.id"))
+    compliance_report_id: Mapped[str | None] = mapped_column(ForeignKey("compliance_reports.id"))
+    plan_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    package_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    execution_mode: Mapped[str] = mapped_column(String(16), nullable=False)
+    account_identity_hash: Mapped[str | None] = mapped_column(String(64))
+    approved_by: Mapped[str] = mapped_column(String(120), nullable=False)
+    developer_authorized: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class ReconciliationRecord(Base):
+    __tablename__ = "play_reconciliation_records"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
+    manifest_id: Mapped[str] = mapped_column(ForeignKey("release_manifests.id"), nullable=False)
+    source_job_id: Mapped[str | None] = mapped_column(ForeignKey("publishing_jobs.id"))
+    browser_job_id: Mapped[str | None] = mapped_column(ForeignKey("console_browser_jobs.id"))
+    package_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    manifest_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    observed_track: Mapped[str | None] = mapped_column(String(80))
+    observed_version_code: Mapped[int | None] = mapped_column(Integer)
+    observed_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    evidence_note: Mapped[str] = mapped_column(String(2000), nullable=False)
+    evidence_ids: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    developer_confirmed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    lock_released: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    confirmed_by: Mapped[str] = mapped_column(String(120), nullable=False)
+    confirmed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class PlayTestingStatus(Base):
+    __tablename__ = "play_testing_status"
+    __table_args__ = (UniqueConstraint("application_id", name="uq_play_testing_status_app"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    application_id: Mapped[str] = mapped_column(ForeignKey("applications.id"), nullable=False)
+    account_type: Mapped[str] = mapped_column(String(24), nullable=False, default="unknown")
+    account_created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    account_requirement: Mapped[str] = mapped_column(String(32), nullable=False, default="unknown")
+    internal_test_status: Mapped[str] = mapped_column(String(24), nullable=False, default="unknown")
+    closed_test_status: Mapped[str] = mapped_column(String(24), nullable=False, default="unknown")
+    verified_tester_count: Mapped[int | None] = mapped_column(Integer)
+    continuous_opt_in_days: Mapped[int | None] = mapped_column(Integer)
+    production_access_status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="unknown"
+    )
+    evidence_note: Mapped[str | None] = mapped_column(String(2000))
+    official_source_url: Mapped[str] = mapped_column(String(500), nullable=False)
+    source_checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    verified_by: Mapped[str | None] = mapped_column(String(120))
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

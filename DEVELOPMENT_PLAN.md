@@ -32,8 +32,8 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 | 4 stabilization | CI and Phase 4 correctness/security fixes | Merged to `main` at `bdaf91c` (PR #7) |
 | 5 | Emulator capture and creative assets | Merged through PR #8; screenshot execution now uses a persistent capture queue and exclusive device leases on Phase 7 |
 | 6 | Evidence-backed compliance preparation | Merged through PR #10 at `8d4f022`; live OpenAI provider call remains unverified |
-| 7 | Play Developer API integration | PR #11 merged to `main` at `6aa62c6`; audit corrections are under review in PR #12 on the same Phase 7 branch; mock/fake transport covered, no live credentials or test application verified |
-| 8 | Play Console browser assistance for unsupported flows | Planned |
+| 7 | Play Developer API integration | Merged to `main` at `0befd64` through PR #12; mock/fake transport covered, no live credentials or test application verified |
+| 8 | Play Console browser assistance for unsupported flows | In progress on `phase-8-play-console-browser-agent`; visible Playwright agent, gated modes, persistent jobs and local workflow fixture |
 | 9 | Durable orchestration, retries, recovery, cost controls | Planned |
 | 10 | Full dashboard and approval center | Planned |
 | 11 | Security hardening and cost optimization | Planned |
@@ -51,6 +51,19 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 - [x] Phase 7 PR #11 Actions run #71 passed Actionlint, backend/Ruff, PostgreSQL integration, Docker builds, frontend tests/build, Compose smoke and the required-check aggregator; Android build acceptance was skipped because fixture/toolchain inputs were not configured. PR #11 merged at `6aa62c6`.
 - [x] Audit follow-up adds credential-bound expiring approvals, exact-operation previews, guarded API requests, package/principal locks, worker lease fencing, edit state checks, image append previews, and conservative unknown-outcome reconciliation.
 - [x] Audit follow-up validation: Python 3.13 pytest 119 passed / 4 skipped, Ruff passed, frontend tests 9 passed, and production build passed. GitHub Actions run #78 for PR #12 passed backend tests/Ruff, PostgreSQL integration, Docker builds, frontend tests/build, Compose smoke, Actionlint, and required-check aggregation. Android build acceptance was skipped because fixture/toolchain inputs were absent.
+
+## Phase 8 acceptance targets
+
+- [x] Phase 7 PR #12 was merged to `main` at `0befd64`; Phase 8 starts from that state without recreating earlier work.
+- [x] Add conservative unknown-outcome handling for Google Play mutations, shared package leases, and a release-manifest-bound manual reconciliation endpoint.
+- [x] Add persistent browser profile/session/job/action/evidence/approval/intervention/reconciliation/testing models with an additive Alembic migration.
+- [x] Add optional visible Playwright runtime detection, strict action schemas, approved-origin checks, human auth/MFA intervention, redacted evidence capture, job deadlines/cancel/restart recovery, and backend live-mode gates.
+- [x] Add application-registration preparation, Phase 6 compliance snapshot binding, approved listing/artifact binding, and conditional testing-requirement tracking. Legal declarations and final application creation are never submitted automatically.
+- [x] Add a Play Console browser assistance workspace and a local simulated Console form fixture.
+- [ ] Validate optional Playwright execution against the local fixture when an approved browser binary is available.
+- [ ] Validate a real authorized Google account and Console workflow; no live Console session or submission has been performed.
+- [ ] Validate all GitHub Actions checks and complete Phase 8 pull request review.
+- Local Phase 8 validation: backend 135 passed / 5 skipped, Ruff passed, frontend 10 passed, `npm ci` and production build passed. PostgreSQL, Docker, Actionlint and CI validation remain pending on GitHub Actions; local Playwright execution was skipped because browser binaries are not installed.
 
 ## Phase 1 acceptance
 

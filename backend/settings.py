@@ -17,14 +17,26 @@ class Settings(BaseSettings):
     github_token: SecretStr | None = Field(default=None, validation_alias="GITHUB_TOKEN")
     ai_mode: str = Field(default="mock", pattern="^(mock|openai)$", validation_alias="AI_MODE")
     openai_api_key: SecretStr | None = Field(default=None, validation_alias="OPENAI_API_KEY")
-    openai_model: str = Field(default="gpt-6-luna", min_length=1, max_length=100, validation_alias="OPENAI_MODEL")
+    openai_model: str = Field(
+        default="gpt-6-luna", min_length=1, max_length=100, validation_alias="OPENAI_MODEL"
+    )
     ai_timeout_seconds: int = Field(default=45, gt=0, le=180, validation_alias="AI_TIMEOUT_SECONDS")
     ai_max_retries: int = Field(default=2, ge=0, le=5, validation_alias="AI_MAX_RETRIES")
-    ai_max_generation_cost_usd: float = Field(default=0.10, gt=0, le=100, validation_alias="AI_MAX_GENERATION_COST_USD")
-    ai_monthly_budget_usd: float = Field(default=5.0, gt=0, le=10000, validation_alias="AI_MONTHLY_BUDGET_USD")
-    ai_input_price_per_million_usd: float = Field(default=0.10, ge=0, le=10000, validation_alias="AI_INPUT_PRICE_PER_MILLION_USD")
-    ai_output_price_per_million_usd: float = Field(default=0.50, ge=0, le=10000, validation_alias="AI_OUTPUT_PRICE_PER_MILLION_USD")
-    ai_model_pricing_json: str = Field(default="{}", max_length=4000, validation_alias="AI_MODEL_PRICING_JSON")
+    ai_max_generation_cost_usd: float = Field(
+        default=0.10, gt=0, le=100, validation_alias="AI_MAX_GENERATION_COST_USD"
+    )
+    ai_monthly_budget_usd: float = Field(
+        default=5.0, gt=0, le=10000, validation_alias="AI_MONTHLY_BUDGET_USD"
+    )
+    ai_input_price_per_million_usd: float = Field(
+        default=0.10, ge=0, le=10000, validation_alias="AI_INPUT_PRICE_PER_MILLION_USD"
+    )
+    ai_output_price_per_million_usd: float = Field(
+        default=0.50, ge=0, le=10000, validation_alias="AI_OUTPUT_PRICE_PER_MILLION_USD"
+    )
+    ai_model_pricing_json: str = Field(
+        default="{}", max_length=4000, validation_alias="AI_MODEL_PRICING_JSON"
+    )
     github_timeout_seconds: int = Field(default=12, gt=0, le=60)
     max_repository_size_mb: int = Field(default=250, gt=0, le=2048)
     max_analysis_files: int = Field(default=2500, gt=0, le=10000)
@@ -38,7 +50,9 @@ class Settings(BaseSettings):
         pattern=r"^(none|restricted:[A-Za-z0-9_.-]{1,60})$",
         validation_alias="BUILD_WORKER_NETWORK",
     )
-    build_validator_image: str | None = Field(default=None, validation_alias="BUILD_VALIDATOR_IMAGE")
+    build_validator_image: str | None = Field(
+        default=None, validation_alias="BUILD_VALIDATOR_IMAGE"
+    )
     build_worker_memory_mb: int = Field(
         default=4096, gt=512, le=32768, validation_alias="BUILD_WORKER_MEMORY_MB"
     )
@@ -67,14 +81,41 @@ class Settings(BaseSettings):
     signing_profile_dir: str = Field(
         default="artifacts/signing-profiles", validation_alias="SIGNING_PROFILE_DIR"
     )
-    creative_asset_dir: str = Field(default="artifacts/creative-assets", validation_alias="CREATIVE_ASSET_DIR")
-    max_creative_asset_storage_mb: int = Field(default=10240, gt=0, le=1048576, validation_alias="MAX_CREATIVE_ASSET_STORAGE_MB")
+    creative_asset_dir: str = Field(
+        default="artifacts/creative-assets", validation_alias="CREATIVE_ASSET_DIR"
+    )
+    max_creative_asset_storage_mb: int = Field(
+        default=10240, gt=0, le=1048576, validation_alias="MAX_CREATIVE_ASSET_STORAGE_MB"
+    )
     creative_font_path: str | None = Field(default=None, validation_alias="CREATIVE_FONT_PATH")
-    google_play_mode: str = Field(default="mock", pattern="^(mock|dry_run|live)$", validation_alias="GOOGLE_PLAY_MODE")
-    google_play_credentials_file: str | None = Field(default=None, validation_alias="GOOGLE_PLAY_CREDENTIALS_FILE")
-    google_play_live_test_packages: str = Field(default="", max_length=4000, validation_alias="GOOGLE_PLAY_LIVE_TEST_PACKAGES")
-    google_play_request_timeout_seconds: int = Field(default=120, ge=10, le=300, validation_alias="GOOGLE_PLAY_REQUEST_TIMEOUT_SECONDS")
-    google_play_allow_production: bool = Field(default=False, validation_alias="GOOGLE_PLAY_ALLOW_PRODUCTION")
+    google_play_mode: str = Field(
+        default="mock", pattern="^(mock|dry_run|live)$", validation_alias="GOOGLE_PLAY_MODE"
+    )
+    google_play_credentials_file: str | None = Field(
+        default=None, validation_alias="GOOGLE_PLAY_CREDENTIALS_FILE"
+    )
+    google_play_live_test_packages: str = Field(
+        default="", max_length=4000, validation_alias="GOOGLE_PLAY_LIVE_TEST_PACKAGES"
+    )
+    google_play_request_timeout_seconds: int = Field(
+        default=120, ge=10, le=300, validation_alias="GOOGLE_PLAY_REQUEST_TIMEOUT_SECONDS"
+    )
+    google_play_allow_production: bool = Field(
+        default=False, validation_alias="GOOGLE_PLAY_ALLOW_PRODUCTION"
+    )
+    console_browser_profile_dir: str = Field(
+        default="artifacts/console-browser-profiles", validation_alias="CONSOLE_BROWSER_PROFILE_DIR"
+    )
+    console_browser_evidence_dir: str = Field(
+        default="artifacts/console-browser-evidence",
+        validation_alias="CONSOLE_BROWSER_EVIDENCE_DIR",
+    )
+    console_browser_timeout_seconds: int = Field(
+        default=600, ge=30, le=3600, validation_alias="CONSOLE_BROWSER_TIMEOUT_SECONDS"
+    )
+    console_browser_live_enabled: bool = Field(
+        default=False, validation_alias="CONSOLE_BROWSER_LIVE_ENABLED"
+    )
 
     @field_validator("build_worker_image", "build_validator_image")
     @classmethod
@@ -97,8 +138,15 @@ class Settings(BaseSettings):
                 raise ValueError("AI model price entries must be JSON objects keyed by model name")
             for key in ("input", "output"):
                 amount = prices.get(key)
-                if not isinstance(amount, (int, float)) or not math.isfinite(amount) or amount < 0 or amount > 10000:
-                    raise ValueError("AI model input/output prices must be finite non-negative numbers")
+                if (
+                    not isinstance(amount, (int, float))
+                    or not math.isfinite(amount)
+                    or amount < 0
+                    or amount > 10000
+                ):
+                    raise ValueError(
+                        "AI model input/output prices must be finite non-negative numbers"
+                    )
         return value
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")

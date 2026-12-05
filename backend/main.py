@@ -27,6 +27,7 @@ def create_app(
     start_build_worker: bool | None = None,
     start_publishing_worker: bool | None = None,
     start_capture_worker: bool | None = None,
+    start_console_browser_worker: bool | None = None,
 ) -> FastAPI:
     resolved_database_url = database_url or settings.database_url
     resolved_username = auth_username or settings.auth_username
@@ -39,8 +40,17 @@ def create_app(
     auth_values = (resolved_username, resolved_password, resolved_secret)
     local_auth = LocalAuth(*auth_values) if all(auth_values) else None
     run_build_worker = start_analysis_worker if start_build_worker is None else start_build_worker
-    run_publishing_worker = start_analysis_worker if start_publishing_worker is None else start_publishing_worker
-    run_capture_worker = start_analysis_worker if start_capture_worker is None else start_capture_worker
+    run_publishing_worker = (
+        start_analysis_worker if start_publishing_worker is None else start_publishing_worker
+    )
+    run_capture_worker = (
+        start_analysis_worker if start_capture_worker is None else start_capture_worker
+    )
+    run_console_browser_worker = (
+        start_analysis_worker
+        if start_console_browser_worker is None
+        else start_console_browser_worker
+    )
     database_engine = make_engine(resolved_database_url)
 
     @asynccontextmanager
@@ -55,6 +65,7 @@ def create_app(
         )
         config.set_main_option("sqlalchemy.url", resolved_database_url.replace("%", "%%"))
         command.upgrade(config, "head")
+        from backend.console_agent import ConsoleBrowserWorker
         from backend.workers.analysis import AnalysisWorker
         from backend.workers.builds import BuildWorker
         from backend.workers.capture import CaptureWorker
@@ -76,6 +87,10 @@ def create_app(
             capture_worker = CaptureWorker(application.state.session_factory)
             application.state.capture_worker = capture_worker
             capture_worker.start()
+        if run_console_browser_worker:
+            console_browser_worker = ConsoleBrowserWorker(application.state.session_factory)
+            application.state.console_browser_worker = console_browser_worker
+            console_browser_worker.start()
         yield
         if getattr(application.state, "build_worker", None):
             application.state.build_worker.stop()
@@ -83,6 +98,8 @@ def create_app(
             application.state.publishing_worker.stop()
         if getattr(application.state, "capture_worker", None):
             application.state.capture_worker.stop()
+        if getattr(application.state, "console_browser_worker", None):
+            application.state.console_browser_worker.stop()
         if getattr(application.state, "analysis_worker", None):
             application.state.analysis_worker.stop()
         database_engine.dispose()
@@ -105,8 +122,10 @@ def create_app(
     application.include_router(router, prefix="/api/v1")
     application.include_router(compliance_router, prefix="/api/v1")
     application.include_router(publishing_router, prefix="/api/v1")
+    from backend.console_agent import router as console_browser_router
+
+    application.include_router(console_browser_router, prefix="/api/v1")
     return application
 
 
 app = create_app()
-
