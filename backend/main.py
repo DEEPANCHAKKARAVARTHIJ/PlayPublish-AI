@@ -28,6 +28,7 @@ def create_app(
     start_publishing_worker: bool | None = None,
     start_capture_worker: bool | None = None,
     start_console_browser_worker: bool | None = None,
+    start_orchestration_worker: bool | None = None,
 ) -> FastAPI:
     resolved_database_url = database_url or settings.database_url
     resolved_username = auth_username or settings.auth_username
@@ -50,6 +51,9 @@ def create_app(
         start_analysis_worker
         if start_console_browser_worker is None
         else start_console_browser_worker
+    )
+    run_orchestration_worker = (
+        start_analysis_worker if start_orchestration_worker is None else start_orchestration_worker
     )
     database_engine = make_engine(resolved_database_url)
 
@@ -91,7 +95,15 @@ def create_app(
             console_browser_worker = ConsoleBrowserWorker(application.state.session_factory)
             application.state.console_browser_worker = console_browser_worker
             console_browser_worker.start()
+        if run_orchestration_worker:
+            from backend.orchestration.engine import OrchestrationWorker
+
+            orchestration_worker = OrchestrationWorker(application.state.session_factory)
+            application.state.orchestration_worker = orchestration_worker
+            orchestration_worker.start()
         yield
+        if getattr(application.state, "orchestration_worker", None):
+            application.state.orchestration_worker.stop()
         if getattr(application.state, "build_worker", None):
             application.state.build_worker.stop()
         if getattr(application.state, "publishing_worker", None):
@@ -125,6 +137,9 @@ def create_app(
     from backend.console_agent import router as console_browser_router
 
     application.include_router(console_browser_router, prefix="/api/v1")
+    from backend.orchestration.routes import router as orchestration_router
+
+    application.include_router(orchestration_router, prefix="/api/v1")
     return application
 
 

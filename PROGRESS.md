@@ -1,10 +1,26 @@
 # Progress
 
-## Current main and Phase 8 status
+## Current main and Phase 9 status
 
-Phase 7 and its audit corrections merged to `main` through PR #12 at commit `0befd64`. Its mock/fake transport tests passed, but live Google Play access remains unverified. Phase 8 is in progress on `phase-8-play-console-browser-agent`; no pull request has been opened yet and no live Play Console operation has been performed.
+Phase 8 merged into `main` through PR #13 at `6bda81c` (main CI run 47531817811 passed: 136 backend tests passed, 4 skipped; 10 frontend tests; 2 PostgreSQL tests; Ruff, Actionlint, Docker builds, production build and Compose smoke). Phase 9 is in progress on `phase-9-autonomous-agent-orchestration`. No Google authentication, Play Console session, Publishing API mutation, real Android build, live OpenAI call or device capture has been performed.
 
-### Phase 8 implementation in progress
+### Phase 9 implementation
+
+- Task 1 Phase 8 safety fixes: shared atomic package-lease service used by publishing and browser workflows; per-action live rechecks; observed Google account, developer ID and app/package identity verified and pinned before every mutation; intervention resolution revokes authorization and requires re-approval (and account re-confirmation after manual authentication); fail-closed screenshot redaction; authentication and credential pages are never captured; reviewed resource-host routing (top-level navigation limited to Play Console and Google sign-in, no header/script/challenge manipulation, blocked-request diagnostics); developer-confirmed vs independently verified identity; blocked leases kept after any uncertain mutation; reconciliation for every mutating browser workflow; publishing manual reconciliation now releases the lock owned by the create-edit job and stays blocked while sibling operations are uncertain. Also fixed: browser AAB upload argument errors, orphaned browser windows, health checks overriding close requests, dry-run re-approval conflicts, paused jobs never expiring, publishing/capture worker threads dying on errors, the capture worker's naive/aware datetime crash, and Windows tool resolution for signing ACLs.
+- Orchestrator: nine-agent registry, eight DAG templates, persistent engine, unified approval center, one-click Prepare Release, resource/cost endpoint, evidence export and orchestration dashboard. Simulated mode uses a deterministic fixture repository analyzed by the real analyzer and explicitly simulated artifacts that can never enter a release manifest.
+- Fixed a pre-existing Phase 4 defect found by the orchestrated workflow: store-listing profile building crashed on real analyzer reports (nested summary, list-valued dependencies).
+- Docker Compose now keeps every storage path on the persistent `/data` volume. SQLite uses WAL and a busy timeout for concurrent workers. Dashboard mojibake fixed.
+
+### Phase 9 validation status
+
+- Local Python 3.13: backend 193 passed, 6 skipped (real Android build gate, Windows symlink privilege, and four PostgreSQL-only tests); Ruff passed; frontend Vitest 13 passed; production build passed; Alembic head `20261205_0012`; Phase 9 tables match their migration.
+- Local browser-agent fixture: complete live-mode worker run in Playwright Chromium (operator-approved install) with request fulfilment from local fixture pages; identity verification, re-approval, redaction masking and resource blocking verified. Not a test of the real Play Console.
+- Dashboard screenshots captured from the real backend and built dashboard: `docs/screenshots/`.
+- Pending: GitHub Actions (Actionlint, PostgreSQL concurrency, Docker builds, Compose smoke) on the Phase 9 pull request.
+
+## Phase 8 — Play Console browser assistance (merged through PR #13)
+
+### Phase 8 implementation
 
 - Added conservative unknown outcomes for ambiguous Publishing API mutations and held package leases until release-specific developer reconciliation.
 - Added persistent browser profile, browser session, browser job, structured attempt, page evidence, manual intervention, approval, reconciliation, and account testing status models with an additive Alembic migration.

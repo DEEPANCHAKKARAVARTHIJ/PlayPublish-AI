@@ -21,10 +21,18 @@ services:
       MAX_BUILD_REPOSITORY_MB: ${MAX_BUILD_REPOSITORY_MB:-500}
       MAX_BUILD_ARTIFACT_MB: ${MAX_BUILD_ARTIFACT_MB:-1024}
       MAX_BUILD_CACHE_MB: ${MAX_BUILD_CACHE_MB:-2048}
-      BUILD_ARTIFACT_DIR: ${BUILD_ARTIFACT_DIR:-artifacts/builds}
+      BUILD_ARTIFACT_DIR: ${BUILD_ARTIFACT_DIR:-/data/artifacts/builds}
       MAX_ARTIFACT_STORAGE_MB: ${MAX_ARTIFACT_STORAGE_MB:-10240}
       ARTIFACT_RETENTION_DAYS: ${ARTIFACT_RETENTION_DAYS:-90}
       SIGNING_PROFILE_DIR: ${SIGNING_PROFILE_DIR:-/data/signing-profiles}
+      # Every storage path lives on the persistent volume with the database, so recreating
+      # the container never leaves records pointing at deleted files.
+      CREATIVE_ASSET_DIR: ${CREATIVE_ASSET_DIR:-/data/artifacts/creative-assets}
+      CONSOLE_BROWSER_PROFILE_DIR: ${CONSOLE_BROWSER_PROFILE_DIR:-/data/console-browser-profiles}
+      CONSOLE_BROWSER_EVIDENCE_DIR: ${CONSOLE_BROWSER_EVIDENCE_DIR:-/data/console-browser-evidence}
+      ORCHESTRATION_STORAGE_DIR: ${ORCHESTRATION_STORAGE_DIR:-/data/orchestration}
+      ORCHESTRATION_MAX_ACTIVE_RUNS: ${ORCHESTRATION_MAX_ACTIVE_RUNS:-4}
+      ORCHESTRATION_MAX_CONCURRENT_BUILDS: ${ORCHESTRATION_MAX_CONCURRENT_BUILDS:-1}
       ANALYSIS_TIMEOUT_SECONDS: ${ANALYSIS_TIMEOUT_SECONDS:-600}
     volumes:
       - playpublish-data:/data

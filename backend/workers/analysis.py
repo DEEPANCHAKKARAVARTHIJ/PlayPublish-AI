@@ -31,6 +31,28 @@ def _expired(value: datetime | None, now: datetime) -> bool:
     return value <= now
 
 
+def persist_analysis_report(db, job: AnalysisJob, report: dict) -> AnalysisReport:
+    """Store an analyzer result and its evidence rows for a claimed job (no commit)."""
+    record = AnalysisReport(
+        job_id=job.id,
+        application_id=job.application_id,
+        commit_sha=job.commit_sha,
+        analyzer_version=job.analyzer_version or ANALYZER_VERSION,
+        summary=report,
+    )
+    db.add(record)
+    db.flush()
+    for finding in report.get("findings", []):
+        db.add(EvidenceRecord(report_id=record.id, **finding))
+    for dependency in report.get("dependencies", []):
+        db.add(DetectedDependency(report_id=record.id, **dependency))
+    for permission in report.get("permissions", []):
+        db.add(DetectedPermission(report_id=record.id, **permission))
+    for finding in report.get("compliance", []):
+        db.add(ComplianceFinding(report_id=record.id, **finding))
+    return record
+
+
 def _start_heartbeat(factory: sessionmaker, job_id: str, worker_id: str) -> threading.Event:
     stop = threading.Event()
 
@@ -138,23 +160,7 @@ def process_queued_job(
                 job.error = "Analysis exceeded its execution deadline."
                 job.progress = "Analysis deadline exceeded"
             else:
-                record = AnalysisReport(
-                    job_id=job.id,
-                    application_id=job.application_id,
-                    commit_sha=job.commit_sha,
-                    analyzer_version=job.analyzer_version or ANALYZER_VERSION,
-                    summary=report,
-                )
-                db.add(record)
-                db.flush()
-                for finding in report.get("findings", []):
-                    db.add(EvidenceRecord(report_id=record.id, **finding))
-                for dependency in report.get("dependencies", []):
-                    db.add(DetectedDependency(report_id=record.id, **dependency))
-                for permission in report.get("permissions", []):
-                    db.add(DetectedPermission(report_id=record.id, **permission))
-                for finding in report.get("compliance", []):
-                    db.add(ComplianceFinding(report_id=record.id, **finding))
+                persist_analysis_report(db, job, report)
                 job.status = "completed"
                 job.progress = "Analysis complete"
                 job.error = None

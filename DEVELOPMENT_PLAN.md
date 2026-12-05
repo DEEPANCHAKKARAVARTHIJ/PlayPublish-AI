@@ -33,9 +33,9 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 | 5 | Emulator capture and creative assets | Merged through PR #8; screenshot execution now uses a persistent capture queue and exclusive device leases on Phase 7 |
 | 6 | Evidence-backed compliance preparation | Merged through PR #10 at `8d4f022`; live OpenAI provider call remains unverified |
 | 7 | Play Developer API integration | Merged to `main` at `0befd64` through PR #12; mock/fake transport covered, no live credentials or test application verified |
-| 8 | Play Console browser assistance for unsupported flows | In progress on `phase-8-play-console-browser-agent`; visible Playwright agent, gated modes, persistent jobs and local workflow fixture |
-| 9 | Durable orchestration, retries, recovery, cost controls | Planned |
-| 10 | Full dashboard and approval center | Planned |
+| 8 | Play Console browser assistance for unsupported flows | Merged to `main` at `6bda81c` through PR #13; Phase 9 adds targeted safety fixes |
+| 9 | Autonomous agent orchestration: agent registry, DAG workflows, persistent engine, approval center, recovery, resource and cost controls | In progress on `phase-9-autonomous-agent-orchestration` |
+| 10 | Full dashboard and approval center (Phase 9 delivers the orchestration workspace and a unified approval center) | Planned |
 | 11 | Security hardening and cost optimization | Planned |
 | 12 | End-to-end testing track validation | Planned |
 
@@ -51,6 +51,18 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 - [x] Phase 7 PR #11 Actions run #71 passed Actionlint, backend/Ruff, PostgreSQL integration, Docker builds, frontend tests/build, Compose smoke and the required-check aggregator; Android build acceptance was skipped because fixture/toolchain inputs were not configured. PR #11 merged at `6aa62c6`.
 - [x] Audit follow-up adds credential-bound expiring approvals, exact-operation previews, guarded API requests, package/principal locks, worker lease fencing, edit state checks, image append previews, and conservative unknown-outcome reconciliation.
 - [x] Audit follow-up validation: Python 3.13 pytest 119 passed / 4 skipped, Ruff passed, frontend tests 9 passed, and production build passed. GitHub Actions run #78 for PR #12 passed backend tests/Ruff, PostgreSQL integration, Docker builds, frontend tests/build, Compose smoke, Actionlint, and required-check aggregation. Android build acceptance was skipped because fixture/toolchain inputs were absent.
+
+## Phase 9 acceptance targets
+
+- [x] Phase 8 merged to `main` at `6bda81c` through PR #13; Phase 9 starts from that state.
+- [x] Task 1 safety fixes: per-action rechecks (live gate, account, approval expiry and authorization sequence, manifest, compliance, session deadline, package lease); observed account/developer/app/package identity before every mutation; re-approval after interventions; fail-closed redaction; no capture of authentication pages; reviewed resource-host policy without bypassing Google protections; developer-confirmed vs independently verified identity; blocked leases preserved after any uncertain mutation; atomic API/browser lease acquisition and concurrency tests.
+- [x] Complete local browser-agent fixture run with an operator-approved Playwright Chromium binary (offline request fulfilment; not evidence of live Console compatibility).
+- [x] Persistent orchestration models and additive migration `20261205_0012`; nine registered agents; eight validated DAG templates; deterministic engine with atomic claims, leases, heartbeats, fencing, bounded retries, deadlines, cancellation propagation, restart recovery, checkpoints and dependency invalidation.
+- [x] Unified approval center that never converts workflow approval into external authorization; one-click Prepare Release; resource and cost endpoint; orchestration dashboard distinguishing simulated from actual execution.
+- [x] Deterministic mocked end-to-end workflow including restart midway, agent failure and retry, upstream commit change invalidating downstream approvals, export, and proof that simulated artifacts never become publishing records.
+- [x] Backend, frontend, Ruff, production build, and Alembic single-head validation locally.
+- [ ] GitHub Actions validation (actionlint, PostgreSQL concurrency, Docker builds, Compose smoke) on the Phase 9 pull request.
+- [ ] Live acceptance: real Google authentication and Console session, Publishing API internal track, real Android build/signing, live OpenAI generation and device capture remain unverified.
 
 ## Phase 8 acceptance targets
 

@@ -23,3 +23,46 @@
 @media(max-width:800px) { .console-grid { grid-template-columns: 1fr; } }
 .publishing-workspace .muted-note { color: #91a3ae; font-size: 13px; line-height: 1.55; margin: 12px 0 18px; }
 .publishing-workspace code { overflow-wrap: anywhere; }
+.orchestration-workspace fieldset { border: 0; padding: 0; margin: 0; }
+.mode-picker { display: grid; gap: 8px; }
+.mode-option { display: flex !important; grid-template-columns: none; align-items: flex-start; gap: 9px; padding: 10px; border: 1px solid #30332b; border-radius: 7px; cursor: pointer; }
+.mode-option.selected { border-color: #92b851; background: #1f2419; }
+.mode-option input { width: auto !important; margin-top: 2px; }
+.mode-option strong { display: block; color: #e3e8da; font-size: 11px; text-transform: capitalize; }
+.mode-option small { display: block; margin-top: 3px; }
+.form-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.locale-picker { display: flex; flex-wrap: wrap; gap: 10px; }
+.checkbox-label { display: flex !important; align-items: center; gap: 6px; color: #c1c5bb; font-size: 10px; }
+.checkbox-label input { width: auto !important; }
+.resource-list { display: grid; gap: 7px; margin: 0; }
+.resource-list div { display: grid; grid-template-columns: 120px 1fr; gap: 8px; font-size: 10px; }
+.resource-list dt { color: #8f9588; }
+.resource-list dd { margin: 0; color: #d8ddcf; overflow-wrap: anywhere; }
+.run-history { display: flex; flex-wrap: wrap; gap: 8px; }
+.run-header { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; justify-content: space-between; }
+.run-header p { display: flex; align-items: center; gap: 5px; margin: 4px 0 0; }
+.mode-badge { font: 600 9px 'DM Mono', monospace; letter-spacing: .6px; padding: 5px 8px; border-radius: 5px; }
+.mode-badge.simulated { background: #2c2a1b; color: #f2d36b; border: 1px dashed #8a7a33; }
+.mode-badge.actual { background: #1d2c36; color: #8fc7ff; border: 1px solid #2f5068; }
+.state-pill { font: 500 9px 'DM Mono', monospace; padding: 4px 8px; border-radius: 12px; background: #292d25; color: #c9cec0; text-transform: uppercase; }
+.readiness { display: flex; gap: 8px; align-items: flex-start; padding: 10px; border-radius: 7px; background: #20241b; border: 1px solid #353b2c; font-size: 11px; color: #c6cbbd; }
+.readiness.ready { border-color: #5f7d36; color: #d9f2b3; }
+.dag { display: flex; gap: 12px; overflow-x: auto; padding-bottom: 6px; }
+.dag-column { display: grid; align-content: start; gap: 8px; min-width: 150px; }
+.dag-node { display: grid; gap: 3px; padding: 8px 9px; border-radius: 7px; border: 1px solid #343a2c; background: #181b15; font-size: 10px; }
+.dag-node strong { color: #e3e8da; font-size: 10px; }
+.dag-node small { color: #8b9184; font-size: 9px; }
+.dag-node span { font: 500 9px 'DM Mono', monospace; text-transform: uppercase; color: #a9ae9f; }
+.state-completed, .dag-node.state-skipped { border-color: #4f6b2c; }
+.dag-node.state-completed span, .state-text.state-completed { color: #bdf36d; }
+.dag-node.state-running, .dag-node.state-queued, .dag-node.state-waiting_external { border-color: #2f5068; }
+.dag-node.state-running span, .state-text.state-running, .state-text.state-waiting_external { color: #8fc7ff; }
+.dag-node.state-waiting_approval, .dag-node.state-waiting_developer_input { border-color: #7a6326; }
+.dag-node.state-waiting_approval span, .dag-node.state-waiting_developer_input span, .state-text.state-waiting_approval, .state-text.state-waiting_developer_input { color: #eec176; }
+.dag-node.state-failed, .dag-node.state-unknown_external_outcome, .dag-node.state-blocked { border-color: #7a3a2f; }
+.dag-node.state-failed span, .dag-node.state-unknown_external_outcome span, .state-text.state-failed, .state-text.state-unknown_external_outcome { color: #ff9e85; }
+.step-table { display: grid; }
+.missing-list { margin: 2px 0 2px 16px; padding: 0; color: #eec176; font-size: 10px; }
+.event-log { max-height: 220px; overflow: auto; display: grid; gap: 3px; font-size: 10px; color: #b8bfad; }
+.event-log small { color: #6f7569; font-family: 'DM Mono', monospace; }
+@media (max-width: 700px) { .form-pair { grid-template-columns: 1fr; } .resource-list div { grid-template-columns: 1fr; } }

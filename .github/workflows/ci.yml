@@ -54,7 +54,8 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: python -m pip install -e ".[dev]"
-      - run: python -m pytest backend/tests/test_postgres_integration.py
+      # Migration integration first, then lease and orchestration claim races on PostgreSQL.
+      - run: python -m pytest backend/tests/test_postgres_integration.py backend/tests/test_console_safety.py backend/tests/test_orchestration.py -k postgres
         env:
           TEST_POSTGRES_URL: postgresql+psycopg://playpublish:playpublish-test@localhost:5432/playpublish_test
   compose-smoke:
