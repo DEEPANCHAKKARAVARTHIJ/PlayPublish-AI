@@ -1,8 +1,24 @@
 # Progress
 
-## Current main and Phase 7 status
+## Current main and Phase 8 status
 
-Phase 6 merged to `main` through PR #10 at commit `8d4f022`. The Phase 5 revert PR #9 was closed without merging. Phase 7 PR #11 merged to `main` at `6aa62c6` while its audit follow-up was in progress. The follow-up remains on `phase-7-google-play-api-integration` and is open for review as PR #12; no Google Play mutation has been performed.
+Phase 7 and its audit corrections merged to `main` through PR #12 at commit `0befd64`. Its mock/fake transport tests passed, but live Google Play access remains unverified. Phase 8 is in progress on `phase-8-play-console-browser-agent`; no pull request has been opened yet and no live Play Console operation has been performed.
+
+### Phase 8 implementation in progress
+
+- Added conservative unknown outcomes for ambiguous Publishing API mutations and held package leases until release-specific developer reconciliation.
+- Added persistent browser profile, browser session, browser job, structured attempt, page evidence, manual intervention, approval, reconciliation, and account testing status models with an additive Alembic migration.
+- Added optional Playwright detection and visible persistent profiles. Authentication stays manual; credentials, OTPs and recovery codes are never requested from the user or stored in app records. Navigation and requests are restricted to Google Play Console and Google authentication origins.
+- Added an allowlisted structured action plan, approval fingerprint, deadlines, cancellation, restart-to-unknown recovery, output redaction, evidence checksums, and browser/API package-lease coordination. MOCK and DRY RUN do not launch a browser or make Google requests; LIVE remains disabled unless explicitly enabled by backend configuration and still requires a verified account and per-plan approval.
+- Added preparation paths for app registration, approved Phase 6 compliance evidence, approved listing and release artifacts, manual reconciliation evidence, and account-specific testing requirement tracking. Legal declarations, application creation, content ratings, and submissions require manual handling.
+- Added an application Play Console workspace and a local simulated form fixture. The fixture is not a test of the real Play Console UI.
+- Browser library and browser binaries are absent in the local environment. No browser or OS dependency was installed. Pillow is also unavailable under the active Python 3.15 environment; the Python 3.13 interpreter has the repository dependencies and is used for validations.
+
+### Phase 8 validation status
+
+- Local validation on Python 3.13: backend suite 135 passed, 5 skipped; Ruff passed; frontend tests 10 passed; `npm ci` completed with zero reported vulnerabilities; frontend production build passed; Alembic reports `20261205_0011` as the single head. The skip set includes gated integration tests and the optional Playwright fixture test because no approved browser binary is installed.
+- Docker and Actionlint are unavailable on the local host. PostgreSQL integration requires its CI service. GitHub Actions validation remains pending on the feature branch.
+- Live Play Console acceptance, Google account authentication, and live submissions have not been performed. Local fixture verification through an actual browser remains gated on an approved browser installation.
 
 ### Phase 7 implemented on the feature branch
 

@@ -7,5 +7,19 @@
 .data-category-list{max-height:520px;overflow:auto;border:1px solid #292c25;border-radius:7px;margin:10px 0}.data-category-list .app-row{display:grid;grid-template-columns:minmax(130px,1fr) repeat(4,minmax(110px,1fr));align-items:end}.data-category-list strong{font-size:10px;color:#d8ddcf}.data-category-list label{min-width:0}.data-category-list input,.data-category-list select{font-size:10px}@media(max-width:850px){.data-category-list .app-row{grid-template-columns:repeat(2,minmax(0,1fr))}}
 
 .publishing-workspace h4 { margin: 28px 0 12px; color: #dce9ef; }
+.console-workspace { display: grid; gap: 16px; margin-top: 16px; }
+.console-workspace h4 { margin: 0 0 12px; color: #dce9ef; }
+.console-workspace p,.console-workspace small { color: #9da395; font-size: 11px; line-height: 1.55; }
+.console-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 14px; }
+.console-card { display: grid; align-content: start; gap: 11px; padding: 16px; border: 1px solid #2b2e27; background: #151713; border-radius: 8px; }
+.console-card label { display: grid; gap: 6px; color: #c1c5bb; font-size: 10px; }
+.console-card input,.console-card select { width: 100%; padding: 9px; border: 1px solid #373b32; border-radius: 6px; background: #11130f; color: #e7e9e2; font: 11px 'DM Sans',sans-serif; }
+.console-card textarea { width: 100%; min-height: 90px; resize: vertical; padding: 9px; border: 1px solid #373b32; border-radius: 6px; background: #11130f; color: #e7e9e2; font: 11px 'DM Sans',sans-serif; }
+.console-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.console-note { display: flex; align-items: center; gap: 6px; }
+.console-evidence { display: block; max-width: 100%; max-height: 480px; object-fit: contain; border: 1px solid #373b32; border-radius: 6px; }
+.console-audit { display: grid; gap: 4px; padding: 9px 0; border-bottom: 1px solid #292c25; font-size: 10px; }
+.console-audit span,.console-audit small { color: #92998b; }
+@media(max-width:800px) { .console-grid { grid-template-columns: 1fr; } }
 .publishing-workspace .muted-note { color: #91a3ae; font-size: 13px; line-height: 1.55; margin: 12px 0 18px; }
 .publishing-workspace code { overflow-wrap: anywhere; }
