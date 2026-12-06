@@ -182,10 +182,35 @@ def _worker_container_environment_flags(image: str) -> list[str]:
     ]
 
 
-def _gradle_worker_script(task: str, network: str, finished_marker: str) -> str:
+def _proxy_setup(proxy: str | None) -> str:
+    """Shell that routes the warm-up pass (wrapper download and dependency resolution)
+    through the allow-listing egress proxy. Only a validated host and port are used."""
+    if not proxy:
+        return ""
+    match = re.fullmatch(r"http://([a-z0-9][a-z0-9.-]{0,120}):([0-9]{2,5})", proxy)
+    if not match:
+        raise BuildEngineError("environment", "BUILD_WORKER_PROXY is not a valid http://host:port.")
+    host, port = match.groups()
+    properties = "\\n".join(
+        f"systemProp.{scheme}.{key}={value}"
+        for scheme in ("http", "https")
+        for key, value in (("proxyHost", host), ("proxyPort", port))
+    )
+    return (
+        f"printf '{properties}\\n' > \"$GRADLE_USER_HOME/gradle.properties\"; "
+        f"export JAVA_OPTS='-Dhttp.proxyHost={host} -Dhttp.proxyPort={port} "
+        f"-Dhttps.proxyHost={host} -Dhttps.proxyPort={port}'; "
+    )
+
+
+def _gradle_worker_script(
+    task: str, network: str, finished_marker: str, proxy: str | None = None
+) -> str:
     """Run an optional restricted-network cache warmup followed by an offline build."""
     gradle = "/bin/sh ./gradlew --no-daemon --console=plain --max-workers=2"
-    prewarm = f"{gradle} {task}; " if network != "none" else ""
+    prewarm = (
+        f"{_proxy_setup(proxy)}{gradle} {task}; unset JAVA_OPTS; " if network != "none" else ""
+    )
     return (
         f"set -eu; tar -xf - -C /workspace; cd /workspace; "
         f"{prewarm}"
@@ -563,7 +588,9 @@ def run_isolated_build(
     output_kind = "bundle" if artifact_type == "aab" else "apk"
     output_directory = f"/workspace/{module + '/' if module else ''}build/outputs/{output_kind}"
     finished_marker = f"__PLAYPUBLISH_BUILD_FINISHED_{uuid4().hex}__"
-    worker_script = _gradle_worker_script(task, network, finished_marker)
+    worker_script = _gradle_worker_script(
+        task, network, finished_marker, settings.build_worker_proxy if network != "none" else None
+    )
     create_args = [
         "create",
         "--pull=never",

@@ -31,3 +31,19 @@ def test_integrity_reports_a_pre_migration_database_instead_of_failing(tmp_path)
     report = maintenance.integrity(f"sqlite:///{database.as_posix()}")
     assert report["migration_current"] is None and report["migration_up_to_date"] is False
     assert report["integrity_check"] == "ok"
+
+
+def test_dependency_warmup_uses_only_the_egress_proxy_and_build_stays_offline():
+    import pytest
+
+    from backend.builds.engine import BuildEngineError, _gradle_worker_script
+
+    script = _gradle_worker_script(":app:bundleRelease", "pp-build", "DONE", "http://pp-egress:3128")
+    warmup, offline = script.split("unset JAVA_OPTS;")
+    assert "systemProp.https.proxyHost=pp-egress" in warmup and "--offline" not in warmup
+    assert "--offline --rerun-tasks :app:bundleRelease" in offline
+    isolated = _gradle_worker_script(":app:bundleRelease", "none", "DONE")
+    assert "proxyHost" not in isolated and isolated.count("gradlew") == 1
+    for bad in ("http://pp-egress:3128; rm -rf /", "https://pp-egress:3128", "http://a b:1"):
+        with pytest.raises(BuildEngineError):
+            _gradle_worker_script(":app:assembleDebug", "pp-build", "DONE", bad)

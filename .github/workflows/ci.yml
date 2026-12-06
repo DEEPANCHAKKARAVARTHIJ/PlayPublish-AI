@@ -279,7 +279,12 @@ jobs:
       RUN_ANDROID_BUILD_INTEGRATION: "1"
       ANDROID_FIXTURE_REPOSITORY: ${{ vars.ANDROID_FIXTURE_REPOSITORY }}
       ANDROID_FIXTURE_COMMIT_SHA: ${{ vars.ANDROID_FIXTURE_COMMIT_SHA }}
-      BUILD_WORKER_NETWORK: none
+      # Internal network with no route out; the only egress is the allow-listing proxy
+      # (build-worker/egress/squid.conf), used by the dependency warm-up pass. The real
+      # build runs Gradle offline.
+      BUILD_WORKER_NETWORK: restricted:pp-build
+      BUILD_WORKER_PROXY: http://pp-egress:3128
+      SQUID_IMAGE: ubuntu/squid:latest@sha256:6a097f68bae708cedbabd6188d68c7e2e7a38cedd05a176e1cc0ba29e3bbe029
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -311,10 +316,26 @@ jobs:
           docker build --build-arg ANDROID_VALIDATOR_BASE="$ANDROID_VALIDATOR_BASE" -t playpublish-validator:ci artifact-validator
           echo "BUILD_WORKER_IMAGE=$(docker image inspect --format '{{.Id}}' playpublish-worker:ci)" >> "$GITHUB_ENV"
           echo "BUILD_VALIDATOR_IMAGE=$(docker image inspect --format '{{.Id}}' playpublish-validator:ci)" >> "$GITHUB_ENV"
+      - name: Start the restricted build network and allow-listing egress proxy
+        run: |
+          docker network create --internal pp-build
+          docker run -d --name pp-egress --network bridge             -v "$PWD/build-worker/egress/squid.conf:/etc/squid/squid.conf:ro" "$SQUID_IMAGE"
+          docker network connect pp-build pp-egress
+          sleep 5
+          # Prove the policy: an approved repository is reachable, an unrelated host is not.
+          docker run --rm --network pp-build curlimages/curl:8.11.1@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69             -sS -o /dev/null -w '%{http_code}
+' -x http://pp-egress:3128 https://dl.google.com/android/repository/repository2-3.xml
+          if docker run --rm --network pp-build curlimages/curl:8.11.1@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69               -sS -o /dev/null --max-time 15 -x http://pp-egress:3128 https://play.google.com/; then
+            echo "Egress policy allowed a non-repository host" >&2
+            exit 1
+          fi
       - name: Run live GitHub, Docker, APK, AAB, signature and persistence acceptance
         env:
           ANDROID_ACCEPTANCE_ARTIFACTS: ${{ runner.temp }}/android-build-acceptance
         run: python -m pytest -q backend/tests/integration/test_real_android_build.py
+      - name: Egress proxy log (hosts contacted during dependency warm-up)
+        if: always()
+        run: docker logs pp-egress 2>&1 | tail -200 || true
       - name: Preserve APK/AAB artifacts and machine-readable reports
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
