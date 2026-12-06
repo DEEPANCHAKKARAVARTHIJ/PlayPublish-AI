@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import secrets
 import statistics
 import sys
 import tempfile
@@ -140,11 +141,13 @@ def measure(size: str, repeat: int) -> dict:
     from backend.main import create_app
 
     with tempfile.TemporaryDirectory(prefix="playpublish-perf-") as work:
+        # Throwaway credentials generated per run for the temporary database.
+        password = secrets.token_urlsafe(18)
         app = create_app(
             database_url=f"sqlite:///{(Path(work) / 'perf.db').as_posix()}",
             auth_username="perf",
-            auth_password="perf-password-123",
-            auth_secret="perf-secret-that-is-long-enough-000001",
+            auth_password=password,
+            auth_secret=secrets.token_urlsafe(48),
             start_analysis_worker=False,
         )
         statements = {"count": 0}
@@ -156,7 +159,7 @@ def measure(size: str, repeat: int) -> dict:
         with TestClient(app) as client:
             first_app, rows = seed(app.state.session_factory, size)
             token = client.post(
-                "/api/v1/auth/token", json={"username": "perf", "password": "perf-password-123"}
+                "/api/v1/auth/token", json={"username": "perf", "password": password}
             ).json()["access_token"]
             headers = {"Authorization": f"Bearer {token}"}
             results = {}

@@ -22,4 +22,6 @@ paths = [
 regexes = [
   '''test-only-[a-z-]+''',
   '''ci-test-[a-z0-9-]+''',
+  # Fake benchmark value committed in 70aaa6c; the script now generates random values.
+  '''perf-secret-that-is-long-enough-000001''',
 ]
