@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import ValidationError
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
@@ -1001,6 +1002,7 @@ def _job_json(job: AnalysisJob, report: AnalysisReport | None = None) -> dict:
         "attempt_count": job.attempt_count,
         "analyzer_version": job.analyzer_version,
         "error": job.error,
+        "report_id": report.id if report else None,
         "report": report.summary if report else None,
     }
 
@@ -2288,7 +2290,15 @@ def edit_store_listing(
         raise HTTPException(status_code=404, detail="Listing version not found")
     if version.approved_at is not None:
         raise HTTPException(status_code=409, detail="Approved versions are immutable; create a new draft version")
-    content = sanitize_listing(ListingContent.model_validate(payload.model_dump()))
+    try:
+        content = sanitize_listing(ListingContent.model_validate(payload.model_dump()))
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail="Listing content exceeds store limits: " + "; ".join(
+                f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}" for error in exc.errors()[:6]
+            ),
+        ) from exc
     profile = db.get(GameProfile, db.get(StoreListingDraft, version.draft_id).profile_id)
     serialized = content.model_dump()
     digest = _listing_hash(serialized)
