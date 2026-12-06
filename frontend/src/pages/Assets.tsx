@@ -56,6 +56,7 @@ export default function Assets({ api, appId, app }: PageContext) {
   const [release, setRelease] = useState('all')
   const [order, setOrder] = useState<string[]>([])
   const [message, setMessage] = useState('')
+  const [approving, setApproving] = useState<string | null>(null)
   useEffect(() => { if (appId) setOrder(readReleaseSelection(appId)) }, [appId])
   const releases = useMemo(() => [...new Set((assets.data ?? []).map(item => item.provenance?.release_binding?.commit_sha).filter(Boolean) as string[])], [assets.data])
   if (!appId) return <><PageHeader title="Creative Assets" /><NoApplication /></>
@@ -72,8 +73,10 @@ export default function Assets({ api, appId, app }: PageContext) {
     try { window.localStorage.setItem(ORDER_KEY(appId), JSON.stringify(next)) } catch { /* selection kept for this view */ }
   }
   async function approve(asset: Asset) {
+    setApproving(asset.id)
     try { await sendJson(api, `/applications/${appId}/assets/${asset.id}/approve`, 'POST'); setMessage(`${asset.kind} approved against SHA-256 ${asset.sha256.slice(0, 12)}.`); await assets.reload() }
     catch (failure) { setMessage(failure instanceof Error ? failure.message : 'Approval failed') }
+    finally { setApproving(null) }
   }
 
   return (
@@ -121,7 +124,7 @@ export default function Assets({ api, appId, app }: PageContext) {
                   {asset.provenance?.release_binding && <span className="muted small">Bound to release commit <Sha value={asset.provenance.release_binding.commit_sha} /></span>}
                   {(asset.findings ?? []).length > 0 && <ul className="findings small">{(asset.findings ?? []).slice(0, 3).map(item => <li key={item.code} className={`severity-${item.severity}`}>{item.severity}: {item.details}</li>)}</ul>}
                   <span className="row">
-                    {asset.approved ? <StatusBadge state="approved" /> : <button type="button" className="btn" disabled={errors.length > 0 || !asset.integrity_valid} onClick={() => void approve(asset)}><CheckCircle2 size={13} aria-hidden /> Approve</button>}
+                    {asset.approved ? <StatusBadge state="approved" /> : <button type="button" className="btn" disabled={approving !== null || errors.length > 0 || !asset.integrity_valid} onClick={() => void approve(asset)}><CheckCircle2 size={13} aria-hidden /> Approve</button>}
                     {asset.approved && !selection.includes(asset.id) && <button type="button" className="btn btn-ghost" onClick={() => persist([...selection, asset.id])}>Add to release</button>}
                   </span>
                 </figcaption>

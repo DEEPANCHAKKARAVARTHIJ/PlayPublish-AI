@@ -1,6 +1,6 @@
 # PlayPublish AI
 
-Local-first workspace for preparing Android game releases for Google Play. Phase 8 Play Console browser assistance merged into `main` through PR #13 at `6bda81c`. Phase 9 workflow orchestration is in development on `phase-9-autonomous-agent-orchestration`. The real Android build integration job is still skipped, so no real APK/AAB has been built through the application. Google Play Publishing API mock mode is the default; no live Google Play connection, Google authentication, Play Console session or publishing mutation has been performed. The orchestrator never publishes automatically.
+Local-first workspace for preparing Android game releases for Google Play. Phase 9 orchestration merged into `main` through PR #14 at `56abdde`. Phase 10 (unified publishing dashboard and targeted orchestration fixes) is in development on `phase-10-unified-publishing-dashboard`. Real Android builds, real gameplay captures, live OpenAI generation and live Google Play publishing remain unverified; no Google authentication, Play Console session or publishing mutation has been performed. Nothing in the application publishes automatically.
 
 ## Requirements
 
@@ -67,6 +67,18 @@ The authenticated API exposes repository validation/metadata/branches/commits an
 The application workspace includes a **Store listings** page. It builds a game profile from the latest static analysis and lets the signed-in user review and confirm facts. Only verified or explicitly user-confirmed facts are sent to the model. Inferred and unknown facts are displayed but withheld. The model receives a compact allowlisted JSON summary; repository source, repository URLs, GitHub tokens, signing information, and other credentials are excluded.
 
 `AI_MODE=mock` is the default and makes no provider calls; mock copy supports English locales only. For live generation, set `AI_MODE=openai`, `OPENAI_API_KEY`, and `OPENAI_MODEL` in an untracked `.env`. The API key remains backend-only and Responses storage is explicitly disabled. Configure timeouts/retries with `AI_TIMEOUT_SECONDS` and `AI_MAX_RETRIES`. `AI_MAX_GENERATION_COST_USD` and `AI_MONTHLY_BUDGET_USD` enforce per-generation limits and atomic monthly reservations. Set model-specific prices in `AI_MODEL_PRICING_JSON` (JSON map from model name to `input` and `output` USD per million tokens); the generic input/output settings are fallbacks. Usage records distinguish provider-reported usage from conservative estimates, and interrupted reservations expire and are settled conservatively. Generation accepts `Idempotency-Key` so retrying the same request returns its existing version.
+
+## Unified publishing dashboard (Phase 10)
+
+The dashboard is a single application with twelve sections (Overview, Applications, Workflows, Builds, Store Listings, Creative Assets, Compliance, Publishing, Play Console, Approvals, Activity and Audit, Settings), deep links, persistent application context, light/dark/system themes and responsive layouts. Every value comes from the existing backend services; there are no mock screens. Highlights:
+
+- **Prepare Release wizard**: eight guided steps that show missing prerequisites and estimated AI cost before starting the persistent workflow.
+- **Workflow monitor**: SVG dependency graph with live steps, attempts, durations, waiting inputs, preserved service-job references, outputs, approvals and invalidations; retry, cancel and refresh-source.
+- **Approval inbox**: exact scope, fingerprint, evidence and consequence for every approval; no approve-all; sensitive approvals stay with their owning service and are labelled as distinct from Google Play decisions.
+- **Builds, listings, assets, compliance and publishing workspaces** with validator results, character counters and previews, provenance-labelled assets, a compliance checklist, and a publishing state machine with no production-rollout control.
+- **Settings** shows environment readiness (not configured / configured / tested / independently verified) without secret values or key paths; **Activity and Audit** exports sanitized JSON or text.
+
+Simulated applications are a distinct kind: they run only simulated workflows, are refused by real repository, build and publishing services, and their evidence never becomes default evidence for real applications. Paid AI authorizations are bound to the exact commit, model, input facts and cost ceiling. See [docs/dashboard.md](docs/dashboard.md), [docs/user-setup-guide.md](docs/user-setup-guide.md) and [docs/environment-configuration.md](docs/environment-configuration.md).
 
 ## Release orchestration (Phase 9)
 
@@ -148,6 +160,8 @@ cd frontend
 npm ci
 npm test
 npm run build
+cd ..
+python frontend/e2e/dashboard_e2e.py   # optional: needs an approved Playwright Chromium
 ```
 
 CI runs actionlint, backend tests and Ruff, PostgreSQL 16 migration/API integration plus package-lease and orchestration claim concurrency tests, frontend tests and production build, Docker image builds, and Docker Compose startup/dashboard/health/login smoke checks. A required-checks job fails if any standard job is missing, skipped, or failed. Phase 7 PR #12 is merged at `0befd64`; its Actions run #78 passed standard checks. The real Android acceptance job was skipped because approved fixture/toolchain inputs are not configured. Phase 8 merged at `6bda81c` (main run 47531817811 passed). The local Chromium browser-agent fixture test (`backend/tests/test_console_browser_fixture.py`) runs when an approved Playwright Chromium binary is installed and is skipped otherwise; real Console acceptance has not run. The separately gated Android acceptance summary reports `SKIPPED` when fixture/toolchain inputs are absent; that result is not a passing real-build test. To run PostgreSQL integration locally, set `TEST_POSTGRES_URL` to a disposable test database. Tests use isolated databases and do not alter the configured application database.

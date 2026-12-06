@@ -44,7 +44,8 @@ export function PlayPreview({ content, appName }: { content: ListingContent; app
 }
 
 function ListingReview({ api, appId, appName }: { api: PageContext['api']; appId: string; appName: string }) {
-  const data = useResource(() => getJson<{ drafts: { versions: ListingVersion[] }[] }>(api, `/applications/${appId}/store-listing`), [api, appId])
+  // Polls so approvals and new versions made in the workspace below appear here too.
+  const data = useResource(() => getJson<{ drafts: { versions: ListingVersion[] }[] }>(api, `/applications/${appId}/store-listing`), [api, appId], 5000)
   const versions = useMemo(() => (data.data?.drafts ?? []).flatMap(draft => draft.versions).sort((a, b) => b.created_at.localeCompare(a.created_at)), [data.data])
   const locales = [...new Set(versions.map(item => item.locale))]
   const [locale, setLocale] = useState<string>('')
