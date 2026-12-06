@@ -100,3 +100,60 @@ def test_inputs_changed_between_authorization_and_invocation_never_reach_the_pro
     assert "changed after authorization" in (step.get("waiting_reason") or "") + " ".join(
         step.get("missing_inputs") or []
     ), step
+
+
+def _approve_cost(env, run_id):
+    request = next(
+        item
+        for item in _detail(env, env.real_base, run_id)["approvals"]
+        if item["kind"] == "ai_generation_cost" and item["state"] == "pending"
+    )
+    decided = env.client.post(
+        f"{env.real_base}/approvals/{request['id']}/decision",
+        headers=env.headers,
+        json={
+            "decision": "approve",
+            "fingerprint": request["fingerprint"],
+            "acknowledge_no_external_authorization": True,
+        },
+    )
+    assert decided.status_code == 200, decided.text
+    return request
+
+
+def test_provider_failure_requires_a_new_authorization_instead_of_replaying_forever(
+    real_app, monkeypatch  # noqa: F811
+):
+    from backend.database.models import OrchestrationCostReservation
+
+    env = real_app
+    _openai(monkeypatch)
+    monkeypatch.setattr(settings, "ai_monthly_budget_usd", 5.0)
+    _report(env, env.real_id, env.connection_id, SHA)
+    run = _start(env, env.real_base, "generate_store_listing", "local").json()
+    env.engine.run_until_idle()
+    first = _approve_cost(env, run["id"])
+
+    def provider_down(*_args, **_kwargs):
+        raise RuntimeError("provider returned 503")
+
+    monkeypatch.setattr(routes, "generate_openai", provider_down)
+    env.engine.run_until_idle()
+    with env.factory() as db:
+        rows = db.scalars(select(OrchestrationCostReservation).order_by(OrchestrationCostReservation.created_at)).all()
+        assert rows[0].state == "failed"
+        # A fresh request with its own operation (and idempotency) key awaits approval.
+        assert len(rows) == 2 and rows[1].state == "requested"
+        assert rows[1].operation_key == rows[0].operation_key + ":r1"
+    pending = [
+        item
+        for item in _detail(env, env.real_base, run["id"])["approvals"]
+        if item["kind"] == "ai_generation_cost" and item["state"] == "pending"
+    ]
+    assert len(pending) == 1 and pending[0]["id"] != first["id"]
+    # Approving the new request leads to a new provider call, not a replayed failure.
+    calls = []
+    monkeypatch.setattr(routes, "generate_openai", lambda *a, **k: calls.append(a) or provider_down())
+    _approve_cost(env, run["id"])
+    env.engine.run_until_idle()
+    assert len(calls) == 1

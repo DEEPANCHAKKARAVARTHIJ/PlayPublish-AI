@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from fastapi import HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from backend.analyzer.android import ANALYZER_VERSION, analyze_android
@@ -1162,8 +1162,8 @@ def generate_listing(ctx: StepContext) -> StepOutcome:
     for locale in locales:
         # Bound to the exact commit: a retry replays the same paid generation, while a new
         # commit can never replay a listing generated for an older one.
-        key = f"orch-{ctx.run.id[:12]}-{ctx.step.id[:12]}-{ctx.run.commit_sha[:16]}-{locale}"
         token = None
+        reservation = None
         if settings.ai_mode != "mock":
             reservation = _cost_reservation(
                 ctx, locale, agent("store_listing").estimate(ctx.options)["per_operation_usd"],
@@ -1179,11 +1179,24 @@ def generate_listing(ctx: StepContext) -> StepOutcome:
                     "max_cost_usd": reservation.max_cost_usd or 0.0,
                 }
             )
+        key = generation_key(ctx, locale, reservation)
         try:
             result = generate_store_listing(
                 ctx.application.id, ListingGenerate(locale=locale), ctx.db, ctx.actor, idempotency_key=key
             )
         except HTTPException as exc:
+            if reservation is not None and _generation_failed(ctx, key):
+                # The provider call failed (its cost was already settled conservatively).
+                # Retire this authorization: the next pass requests a new one, with a new
+                # idempotency key, instead of replaying the failure indefinitely.
+                ctx.db.rollback()
+                retired = ctx.db.get(OrchestrationCostReservation, reservation.id)
+                retired.state, retired.settled_at = "failed", utc_now()
+                ctx.db.commit()
+                return waiting_input(
+                    f"The paid {locale} generation failed at the provider; "
+                    "approve a new cost authorization to try again"
+                )
             return from_http_error(exc, f"{locale} listing generation")
         finally:
             if token is not None:
@@ -1244,17 +1257,68 @@ def _operation_key(locale: str, commit: str, input_fingerprint: str) -> str:
     return f"listing:{locale}:{commit[:12]}:{input_fingerprint[:12]}:{scope[:12]}"
 
 
+# A reservation in one of these states can never authorize another call: a provider failure
+# or a released authorization needs a fresh request that the developer approves again.
+RETIRED_COST_STATES = frozenset({"failed", "released"})
+
+
+def _reservations_for(ctx: StepContext, base: str) -> list[OrchestrationCostReservation]:
+    return list(
+        ctx.db.scalars(
+            select(OrchestrationCostReservation)
+            .where(
+                OrchestrationCostReservation.step_id == ctx.step.id,
+                or_(
+                    OrchestrationCostReservation.operation_key == base,
+                    OrchestrationCostReservation.operation_key.like(base + ":r%"),
+                ),
+            )
+            .order_by(OrchestrationCostReservation.created_at)
+        )
+    )
+
+
+def _current_reservation(
+    ctx: StepContext, locale: str, input_fingerprint: str
+) -> OrchestrationCostReservation | None:
+    base = _operation_key(locale, ctx.run.commit_sha, input_fingerprint)
+    live = [row for row in _reservations_for(ctx, base) if row.state not in RETIRED_COST_STATES]
+    return live[-1] if live else None
+
+
+def _generation_failed(ctx: StepContext, key: str) -> bool:
+    from backend.database.models import AIGenerationJob
+
+    stored = hashlib.sha256(f"{ctx.application.id}:{key}".encode()).hexdigest()
+    # Reload from the database: the route recorded the failure with a bulk UPDATE.
+    job = ctx.db.scalar(
+        select(AIGenerationJob)
+        .where(AIGenerationJob.idempotency_key == stored)
+        .execution_options(populate_existing=True)
+    )
+    return job is not None and job.status == "failed"
+
+
+def generation_key(ctx: StepContext, locale: str, reservation=None) -> str:
+    """Idempotency key of one paid (or mock) generation. Each new authorization after a
+    provider failure gets its own key, so a retry is a new, separately approved call
+    instead of replaying the failed one forever."""
+    key = f"orch-{ctx.run.id[:12]}-{ctx.step.id[:12]}-{ctx.run.commit_sha[:16]}-{locale}"
+    suffix = reservation.operation_key.rpartition(":r")[2] if reservation is not None else ""
+    if reservation is not None and ":r" in reservation.operation_key and suffix.isdigit():
+        key += f"-r{suffix}"
+    return key
+
+
 def _cost_reservation(
     ctx: StepContext, locale: str, estimate: float, input_fingerprint: str
 ) -> OrchestrationCostReservation:
-    operation = _operation_key(locale, ctx.run.commit_sha, input_fingerprint)
-    row = ctx.db.scalar(
-        select(OrchestrationCostReservation).where(
-            OrchestrationCostReservation.step_id == ctx.step.id,
-            OrchestrationCostReservation.operation_key == operation,
-        )
-    )
+    base = _operation_key(locale, ctx.run.commit_sha, input_fingerprint)
+    existing = _reservations_for(ctx, base)
+    live = [item for item in existing if item.state not in RETIRED_COST_STATES]
+    row = live[-1] if live else None
     if row is None:
+        operation = base if not existing else f"{base}:r{len(existing)}"
         row = OrchestrationCostReservation(
             run_id=ctx.run.id,
             step_id=ctx.step.id,
@@ -1294,13 +1358,7 @@ _cost_fingerprint = cost_fingerprint
 def _settle_cost(
     ctx: StepContext, locale: str, input_fingerprint: str, generation_job_id: str | None
 ) -> None:
-    row = ctx.db.scalar(
-        select(OrchestrationCostReservation).where(
-            OrchestrationCostReservation.step_id == ctx.step.id,
-            OrchestrationCostReservation.operation_key
-            == _operation_key(locale, ctx.run.commit_sha, input_fingerprint),
-        )
-    )
+    row = _current_reservation(ctx, locale, input_fingerprint)
     if row is None:
         return
     usage = (
