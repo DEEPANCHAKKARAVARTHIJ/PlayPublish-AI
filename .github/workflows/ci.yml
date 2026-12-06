@@ -285,6 +285,7 @@ jobs:
       BUILD_WORKER_NETWORK: restricted:pp-build
       BUILD_WORKER_PROXY: http://pp-egress:3128
       SQUID_IMAGE: ubuntu/squid:latest@sha256:6a097f68bae708cedbabd6188d68c7e2e7a38cedd05a176e1cc0ba29e3bbe029
+      CURL_IMAGE: curlimages/curl:8.11.1@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -319,13 +320,15 @@ jobs:
       - name: Start the restricted build network and allow-listing egress proxy
         run: |
           docker network create --internal pp-build
-          docker run -d --name pp-egress --network bridge             -v "$PWD/build-worker/egress/squid.conf:/etc/squid/squid.conf:ro" "$SQUID_IMAGE"
+          docker run -d --name pp-egress --network bridge \
+            -v "$PWD/build-worker/egress/squid.conf:/etc/squid/squid.conf:ro" "$SQUID_IMAGE"
           docker network connect pp-build pp-egress
           sleep 5
           # Prove the policy: an approved repository is reachable, an unrelated host is not.
-          docker run --rm --network pp-build curlimages/curl:8.11.1@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69             -sS -o /dev/null -w '%{http_code}
-' -x http://pp-egress:3128 https://dl.google.com/android/repository/repository2-3.xml
-          if docker run --rm --network pp-build curlimages/curl:8.11.1@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69               -sS -o /dev/null --max-time 15 -x http://pp-egress:3128 https://play.google.com/; then
+          docker run --rm --network pp-build "$CURL_IMAGE" -fsS -o /dev/null --max-time 30 \
+            -x http://pp-egress:3128 https://dl.google.com/android/repository/repository2-3.xml
+          if docker run --rm --network pp-build "$CURL_IMAGE" -fsS -o /dev/null --max-time 15 \
+              -x http://pp-egress:3128 https://play.google.com/; then
             echo "Egress policy allowed a non-repository host" >&2
             exit 1
           fi
