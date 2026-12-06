@@ -1,0 +1,86 @@
+[
+  {
+    "item": "Java runtime",
+    "state": "ready",
+    "detail": "Host JDK 25.0.5.1 (needed for keytool/jarsigner signing)",
+    "next_action": "Install a JDK 17+ on the backend host; builds themselves use the worker image JDK."
+  },
+  {
+    "item": "Android SDK",
+    "state": "ready",
+    "detail": "Platforms: 36, 37.0",
+    "next_action": "Install the Android SDK command-line tools; set ANDROID_SDK_ROOT (for apksigner/adb on the host)."
+  },
+  {
+    "item": "Gradle",
+    "state": "unverified",
+    "detail": "Gradle runs from the fixture repository's wrapper inside the isolated worker image",
+    "next_action": "Verified only by a real build in Phase 12 (the approved fixture must include gradlew)."
+  },
+  {
+    "item": "Docker runtime",
+    "state": "missing",
+    "detail": "Docker CLI not found",
+    "next_action": "Install Docker Engine/Desktop; the backend user must be able to run containers."
+  },
+  {
+    "item": "Trusted Android build image",
+    "state": "missing",
+    "detail": "BUILD_WORKER_IMAGE is not set",
+    "next_action": "Build from build-worker/ or artifact-validator/ on a digest-pinned base and set BUILD_WORKER_IMAGE to the image ID."
+  },
+  {
+    "item": "Independent validation image",
+    "state": "missing",
+    "detail": "BUILD_VALIDATOR_IMAGE is not set",
+    "next_action": "Build from build-worker/ or artifact-validator/ on a digest-pinned base and set BUILD_VALIDATOR_IMAGE to the image ID."
+  },
+  {
+    "item": "Approved Android fixture repository",
+    "state": "missing",
+    "detail": "ANDROID_FIXTURE_REPOSITORY and ANDROID_FIXTURE_COMMIT_SHA not set",
+    "next_action": "Choose a small public Android repository you are authorized to build and pin its commit SHA."
+  },
+  {
+    "item": "ADB and emulator",
+    "state": "missing",
+    "detail": "adb: missing; emulator binary: missing; online devices: 0",
+    "next_action": "Start a disposable emulator (or connect an authorized test device) before capture."
+  },
+  {
+    "item": "OpenAI configuration",
+    "state": "missing",
+    "detail": "AI_MODE=mock; key configured: False; no call was made",
+    "next_action": "Set AI_MODE=openai, OPENAI_API_KEY, OPENAI_MODEL and prices; a live call needs explicit cost authorization."
+  },
+  {
+    "item": "Google Play API credentials",
+    "state": "missing",
+    "detail": "Credential reference configured: False; file present: False; content not read",
+    "next_action": "Create a service account with access to the test app only; never commit the key."
+  },
+  {
+    "item": "Authorized existing test application",
+    "state": "missing",
+    "detail": "GOOGLE_PLAY_LIVE_TEST_PACKAGES lists 0 package(s); ownership is not verifiable offline",
+    "next_action": "Allowlist exactly one existing internal-testing app you own; production stays disabled."
+  },
+  {
+    "item": "Play Console browser configuration",
+    "state": "unverified",
+    "detail": "Playwright: True; Chromium: True; CONSOLE_BROWSER_LIVE_ENABLED=False",
+    "next_action": "Install Playwright Chromium; sign in manually in the visible browser during Phase 12 only."
+  },
+  {
+    "item": "Database",
+    "state": "missing",
+    "detail": "Could not read the database (OperationalError)",
+    "next_action": "Run the API once so migrations create the schema."
+  },
+  {
+    "item": "Live acceptance performed",
+    "state": "missing",
+    "detail": "No real Android build, device capture, OpenAI call, Google sign-in or Play publishing has been performed",
+    "next_action": "Follow docs/phase12-acceptance-plan.md with explicit approval for each live step."
+  }
+]

@@ -35,9 +35,9 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 | 7 | Play Developer API integration | Merged to `main` at `0befd64` through PR #12; mock/fake transport covered, no live credentials or test application verified |
 | 8 | Play Console browser assistance for unsupported flows | Merged to `main` at `6bda81c` through PR #13; Phase 9 adds targeted safety fixes |
 | 9 | Autonomous agent orchestration: agent registry, DAG workflows, persistent engine, approval center, recovery, resource and cost controls | Merged to `main` at `56abdde` through PR #14 |
-| 10 | Unified publishing dashboard, approval inbox, environment readiness, activity audit, orchestration fixes | In progress on `phase-10-unified-publishing-dashboard` |
-| 11 | Security hardening and cost optimization | Planned |
-| 12 | End-to-end testing track validation | Planned |
+| 10 | Unified publishing dashboard, approval inbox, environment readiness, activity audit, orchestration fixes | Merged to `main` at `7bc2589` through PR #15 |
+| 11 | Security, reliability and performance hardening for internal-testing acceptance | In progress on `phase-11-security-reliability-optimization` |
+| 12 | Real Android and internal-testing-track acceptance ([plan](docs/phase12-acceptance-plan.md)) | Planned |
 
 ## Phase 7 acceptance targets
 
@@ -51,6 +51,26 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 - [x] Phase 7 PR #11 Actions run #71 passed Actionlint, backend/Ruff, PostgreSQL integration, Docker builds, frontend tests/build, Compose smoke and the required-check aggregator; Android build acceptance was skipped because fixture/toolchain inputs were not configured. PR #11 merged at `6aa62c6`.
 - [x] Audit follow-up adds credential-bound expiring approvals, exact-operation previews, guarded API requests, package/principal locks, worker lease fencing, edit state checks, image append previews, and conservative unknown-outcome reconciliation.
 - [x] Audit follow-up validation: Python 3.13 pytest 119 passed / 4 skipped, Ruff passed, frontend tests 9 passed, and production build passed. GitHub Actions run #78 for PR #12 passed backend tests/Ruff, PostgreSQL integration, Docker builds, frontend tests/build, Compose smoke, Actionlint, and required-check aggregation. Android build acceptance was skipped because fixture/toolchain inputs were absent.
+
+## Phase 11 acceptance targets
+
+- [x] Authentication: atomic, database-shared login reservations before password checks; client, account and device buckets; `Retry-After`; trusted-proxy handling; identical errors; lockout protection and recovery.
+- [x] Sessions: HttpOnly cookie sessions with CSRF, Origin allowlist, idle and absolute expiry, rotation, logout and logout-all; separate revocable bearer tokens for non-browser clients; dashboard holds no token.
+- [x] Signing secrets: `PLAYPUBLISH_SIGNING_` namespace, administrator bindings per application, minimal subprocess environment, credential status diagnostics.
+- [x] Isolation: package identity from verified analysis; strict package guards; simulated applications kept out of live Google Play and Console paths; path segment hardening; streamed large-file hashing and exports.
+- [x] Publishing: uncertain mutations block the edit and package; manifest-bound edits; reconciliation frees edit slots; pre-request failures are definite.
+- [x] Browser: withheld evidence on embedded frames and redirects; worker-owned shutdown of sessions; sign-in interruptions re-run the action.
+- [x] Required gameplay capture: mandatory, verified, approved, commit/APK-bound and retryable with a fresh job.
+- [x] Workers: fenced analysis results, bounded reclaims with original deadlines, resilient loops and heartbeats, SQLite reclaim crash fixed, protected retention; multi-worker tests on SQLite and PostgreSQL.
+- [x] AI: paid-call scope re-verified at invocation; compliance facts redacted.
+- [x] Web: security headers, CSP, trusted hosts, body limits, credentialed CORS for explicit origins, opt-in API docs.
+- [x] Database: backup/verify/restore/integrity/cleanup CLI with restore tests; retention rules documented.
+- [x] Performance: measured before and after; database-side activity search, filters and cursor pagination; batched summaries and overview; indexes.
+- [x] Dashboard: one approval control per asset; stale responses never shown after application switching; cursor-based activity.
+- [x] Supply chain: hash-locked Python dependencies, Pillow/pytest advisories resolved, digest-pinned images, non-root API image, SHA-pinned actions, least-privilege CI, dependency/secret/static/container scans and SBOMs.
+- [x] Browser acceptance job in CI (Chromium fixture tests that fail rather than skip, plus the dashboard journey).
+- [x] Phase 12 readiness diagnostics and acceptance plan.
+- [ ] Live acceptance (Phase 12): real Android build/signing, device capture, live OpenAI, Google sign-in and internal-track publishing.
 
 ## Phase 10 acceptance targets
 

@@ -88,6 +88,7 @@ code, pre, .sha { font-family: var(--mono); font-size: 0.85em; }
 .nav-link:hover { background: var(--surface-raised); color: var(--text); }
 .nav-link.active { background: var(--tone-success-bg); color: var(--tone-success-fg); font-weight: 600; }
 .sign-out { margin-top: auto; }
+.sign-out-all { font-size: 0.85em; }
 .main-column { min-width: 0; display: flex; flex-direction: column; }
 .topbar { position: sticky; top: 0; z-index: 10; display: flex; align-items: center; gap: var(--space-3); padding: var(--space-3) var(--space-5); background: var(--surface); border-bottom: 1px solid var(--border); flex-wrap: wrap; }
 .topbar-actions { margin-left: auto; display: flex; align-items: center; gap: var(--space-2); }

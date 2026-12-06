@@ -145,7 +145,7 @@ function Shell({ api, onSignOut }: { api: Api; onSignOut: (everywhere?: boolean)
           </ul>
         </nav>
         <button type="button" className="btn btn-ghost sign-out" onClick={() => { void onSignOut() }}><LogOut size={15} aria-hidden /> Sign out</button>
-        <button type="button" className="btn btn-ghost sign-out" onClick={() => { void onSignOut(true) }}>Sign out everywhere</button>
+        <button type="button" className="btn btn-ghost sign-out-all" onClick={() => { void onSignOut(true) }}>Sign out everywhere</button>
       </aside>
       <div className="main-column">
         <header className="topbar">

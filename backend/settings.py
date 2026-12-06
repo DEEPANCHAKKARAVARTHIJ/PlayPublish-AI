@@ -49,7 +49,7 @@ class Settings(BaseSettings):
         validation_alias="ALLOWED_HOSTS",
     )
     max_request_body_mb: int = Field(
-        default=1100, ge=1, le=8192, validation_alias="MAX_REQUEST_BODY_MB"
+        default=32, ge=1, le=8192, validation_alias="MAX_REQUEST_BODY_MB"
     )
     expose_api_docs: bool = Field(default=False, validation_alias="EXPOSE_API_DOCS")
     github_token: SecretStr | None = Field(default=None, validation_alias="GITHUB_TOKEN")
