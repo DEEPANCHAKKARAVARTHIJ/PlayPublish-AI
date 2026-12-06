@@ -81,6 +81,12 @@ class WorkflowOptions(BaseModel):
     target_track: Literal["internal"] = "internal"
     release_notes: dict[str, str] = Field(default_factory=dict, max_length=10)
     fixture_revision: int = Field(default=1, ge=1, le=1000)
+    # Gameplay capture through the existing capture worker; every input is explicit.
+    gameplay_capture: Literal["skip", "required"] = "skip"
+    capture_apk_artifact_id: str | None = Field(default=None, pattern=r"^[0-9a-fA-F-]{36}$")
+    capture_device_serial: str | None = Field(default=None, min_length=1, max_length=255, pattern=r"^[A-Za-z0-9._:-]+$")
+    capture_scenario_id: str | None = Field(default=None, pattern=r"^[0-9a-fA-F-]{36}$")
+    confirm_physical_device: bool = False
 
     @field_validator("creative_template")
     @classmethod
@@ -225,12 +231,17 @@ def _run_detail(db: Session, run: OrchestrationRun) -> dict:
     ):
         deps[edge.step_id].append(by_id[edge.depends_on_step_id].step_key)
     refs: dict[str, list[dict]] = {}
+    jobs: dict[str, list[dict]] = {}
     for ref in db.scalars(
         select(OrchestrationArtifactRef)
-        .where(OrchestrationArtifactRef.run_id == run.id, OrchestrationArtifactRef.direction == "output")
+        .where(
+            OrchestrationArtifactRef.run_id == run.id,
+            OrchestrationArtifactRef.direction.in_(("output", "job")),
+        )
         .order_by(OrchestrationArtifactRef.created_at)
     ):
-        refs.setdefault(ref.step_id, []).append(_ref_json(ref))
+        target = jobs if ref.direction == "job" else refs
+        target.setdefault(ref.step_id, []).append(_ref_json(ref))
     executions: dict[str, list[dict]] = {}
     for item in db.scalars(
         select(OrchestrationAgentExecution)
@@ -310,6 +321,9 @@ def _run_detail(db: Session, run: OrchestrationRun) -> dict:
                 else None,
                 "output_summary": step.output_summary,
                 "outputs": refs.get(step.id, []),
+                "service_jobs": jobs.get(step.id, []),
+                "started_at": _iso(step.started_at),
+                "duration_ms": sum(item["duration_ms"] or 0 for item in executions.get(step.id, [])) or None,
                 "executions": executions.get(step.id, []),
                 "invalidation_reason": step.invalidation_reason,
                 "next_attempt_at": _iso(step.next_attempt_at),
@@ -707,9 +721,20 @@ def decide_approval(
     row.state = "approved" if payload.decision == "approve" else "rejected"
     row.resolved_at, row.resolved_by = now, user
     if row.approval_kind == "ai_generation_cost":
+        from backend.orchestration.steps import cost_fingerprint
+
         reservation = db.get(OrchestrationCostReservation, row.subject_id)
         if reservation is None or reservation.state not in {"requested", "authorized"}:
             raise HTTPException(status_code=409, detail="Cost reservation is no longer pending")
+        if (
+            reservation.commit_sha != run.commit_sha
+            or cost_fingerprint(reservation) != row.subject_fingerprint
+            or (reservation.max_cost_usd or 0) < float(settings.ai_max_generation_cost_usd)
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Cost authorization scope changed (commit, inputs, model or ceiling); review the new request",
+            )
         if payload.decision == "approve":
             reservation.state, reservation.authorized_by, reservation.authorized_at = "authorized", user, now
         else:

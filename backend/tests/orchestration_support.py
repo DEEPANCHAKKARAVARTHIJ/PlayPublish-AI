@@ -61,7 +61,11 @@ def orch(tmp_path, monkeypatch):
         application = client.post(
             "/api/v1/applications",
             headers=headers,
-            json={"name": "Fixture Safari", "repository_url": "https://github.com/example/fixture"},
+            json={
+                "name": "Fixture Safari",
+                "repository_url": "https://github.com/example/fixture",
+                "simulated": True,
+            },
         ).json()
         yield SimpleNamespace(
             app=app,

@@ -40,6 +40,9 @@ class Application(Base):
     package_name: Mapped[str | None] = mapped_column(String(255))
     version_name: Mapped[str | None] = mapped_column(String(80))
     version_code: Mapped[int | None] = mapped_column(Integer)
+    # Simulated applications hold only deterministic fixture evidence and are fully
+    # isolated from real workflows, builds, listings, compliance and publishing.
+    simulated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     workflows: Mapped[list["WorkflowRun"]] = relationship(back_populates="application")
 
@@ -1500,6 +1503,10 @@ class OrchestrationCostReservation(Base):
     provider: Mapped[str] = mapped_column(String(40), nullable=False)
     model: Mapped[str] = mapped_column(String(100), nullable=False)
     estimated_usd: Mapped[float] = mapped_column(nullable=False, default=0.0)
+    # The authorization covers exactly this commit, provider/model, input facts and ceiling.
+    commit_sha: Mapped[str | None] = mapped_column(String(40))
+    input_fingerprint: Mapped[str | None] = mapped_column(String(64))
+    max_cost_usd: Mapped[float | None] = mapped_column()
     reported_usd: Mapped[float | None] = mapped_column()
     cost_is_estimate: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     state: Mapped[str] = mapped_column(String(16), nullable=False, default="requested")

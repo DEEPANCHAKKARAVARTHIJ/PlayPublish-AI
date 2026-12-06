@@ -198,5 +198,10 @@ def test_complete_mocked_release_workflow_with_restart_approvals_export_and_inva
             stale = db.query(OrchestrationApprovalRequest).filter_by(run_id=run["id"], state="stale").count()
             assert stale >= 3
             assert db.query(AnalysisReport).count() == 2
-        # Deterministic assets are retained (content-addressed reuse) and need no new approval.
-        assert after_steps["approve_creative_assets"]["state"] == "completed"
+        # Creative assets are bound to the release commit: the new commit gets new asset
+        # versions, and their approval must be given again for this release.
+        assert after_steps["approve_creative_assets"]["state"] == "waiting_approval"
+        new_assets = [ref for ref in after_steps["generate_creative_assets"]["outputs"] if ref["valid"]]
+        old_assets = [ref["ref_id"] for ref in steps(done)["generate_creative_assets"]["outputs"] if ref["valid"]]
+        assert new_assets and all(ref["ref_id"] not in old_assets for ref in new_assets)
+        assert all(ref["details"]["release_commit"] == after["commit_sha"] for ref in new_assets)

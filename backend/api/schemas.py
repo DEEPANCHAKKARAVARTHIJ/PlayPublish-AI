@@ -9,6 +9,8 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 class ApplicationCreate(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     repository_url: str = Field(min_length=1, max_length=300)
+    # A simulated application only ever holds deterministic fixture evidence.
+    simulated: bool = False
 
     @field_validator("repository_url")
     @classmethod
@@ -50,6 +52,7 @@ class ApplicationRead(BaseModel):
     package_name: str | None
     version_name: str | None
     version_code: int | None
+    simulated: bool = False
     created_at: datetime
 
 

@@ -131,6 +131,10 @@ def create_app(
         allow_headers=["Content-Type", "Authorization", "Idempotency-Key"],
     )
     application.include_router(auth_router, prefix="/api/v1")
+    from backend.dashboard import router as dashboard_router
+
+    # /applications/summaries must be matched before parametrised /applications/{id} routes.
+    application.include_router(dashboard_router, prefix="/api/v1")
     application.include_router(router, prefix="/api/v1")
     application.include_router(compliance_router, prefix="/api/v1")
     application.include_router(publishing_router, prefix="/api/v1")

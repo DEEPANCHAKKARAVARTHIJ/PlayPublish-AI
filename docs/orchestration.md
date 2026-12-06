@@ -100,6 +100,16 @@ Only two kinds can be decided in the approval center: `workflow_gate` (the devel
 - Identity is reported as `developer_confirmed` or `independently_verified` (or `observed_mismatch`).
 - Package lease acquisition is atomic for API and browser workflows; a lease stays blocked if any earlier mutation is uncertain; reconciliation is available for all mutating browser workflows and releases the lock owned by the publishing edit job.
 
+## Phase 10 changes
+
+- **Simulated isolation**: applications are created as simulated or real. Simulated workflows run only for simulated applications (and vice versa); real repository, analysis, build and manifest services refuse simulated applications; simulated analysis reports are excluded from the default evidence of real listings, builds and compliance.
+- **Cost authorization binding**: each paid generation needs an authorization bound to the exact commit, provider/model, fingerprint of the confirmed input facts and per-generation ceiling. Changing any of them, or invalidating the source, releases the old authorization and requests a new one; the approval endpoint rechecks the scope.
+- **Job references**: every underlying analysis, build or capture job a step used is recorded permanently (`direction = "job"`) and remains visible after invalidation.
+- **Cancellation reconciliation**: steps with running service jobs enter `cancelling`; the run is finalized and resource slots released only after those jobs stop (or a bounded slot expiry passes).
+- **Fencing and concurrency**: result writes and lease recovery are conditional updates on the exact lease generation; the concurrency limit uses atomic step slots.
+- **Gameplay capture**: with `gameplay_capture = required`, the capture step uses the existing capture worker with an explicitly selected APK (built from the release commit), online device and scenario, and pauses with an explicit list when any prerequisite is missing. Skipped capture claims no gameplay screenshots.
+- **Release binding**: generated creative assets carry a `release_binding` (run and commit); manifests reject assets bound to another commit, and a new commit produces new asset versions that need approval. Manifests accept one approved listing version per locale for the same commit.
+
 ## Unresolved real-integration requirements
 
 - No real Google authentication, Play Console session or Publishing API mutation has been performed.

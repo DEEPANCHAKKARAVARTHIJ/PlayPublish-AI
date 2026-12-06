@@ -34,8 +34,8 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 | 6 | Evidence-backed compliance preparation | Merged through PR #10 at `8d4f022`; live OpenAI provider call remains unverified |
 | 7 | Play Developer API integration | Merged to `main` at `0befd64` through PR #12; mock/fake transport covered, no live credentials or test application verified |
 | 8 | Play Console browser assistance for unsupported flows | Merged to `main` at `6bda81c` through PR #13; Phase 9 adds targeted safety fixes |
-| 9 | Autonomous agent orchestration: agent registry, DAG workflows, persistent engine, approval center, recovery, resource and cost controls | In progress on `phase-9-autonomous-agent-orchestration` |
-| 10 | Full dashboard and approval center (Phase 9 delivers the orchestration workspace and a unified approval center) | Planned |
+| 9 | Autonomous agent orchestration: agent registry, DAG workflows, persistent engine, approval center, recovery, resource and cost controls | Merged to `main` at `56abdde` through PR #14 |
+| 10 | Unified publishing dashboard, approval inbox, environment readiness, activity audit, orchestration fixes | In progress on `phase-10-unified-publishing-dashboard` |
 | 11 | Security hardening and cost optimization | Planned |
 | 12 | End-to-end testing track validation | Planned |
 
@@ -51,6 +51,16 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 - [x] Phase 7 PR #11 Actions run #71 passed Actionlint, backend/Ruff, PostgreSQL integration, Docker builds, frontend tests/build, Compose smoke and the required-check aggregator; Android build acceptance was skipped because fixture/toolchain inputs were not configured. PR #11 merged at `6aa62c6`.
 - [x] Audit follow-up adds credential-bound expiring approvals, exact-operation previews, guarded API requests, package/principal locks, worker lease fencing, edit state checks, image append previews, and conservative unknown-outcome reconciliation.
 - [x] Audit follow-up validation: Python 3.13 pytest 119 passed / 4 skipped, Ruff passed, frontend tests 9 passed, and production build passed. GitHub Actions run #78 for PR #12 passed backend tests/Ruff, PostgreSQL integration, Docker builds, frontend tests/build, Compose smoke, Actionlint, and required-check aggregation. Android build acceptance was skipped because fixture/toolchain inputs were absent.
+
+## Phase 10 acceptance targets
+
+- [x] Phase 9 merged to `main` at `56abdde` (PR #14; main CI run 47540210121 passed).
+- [x] Task 1 orchestration fixes: cost authorization bound to commit, model, input fingerprint and ceiling; fresh authorization after invalidation; simulated application isolation; simulated evidence excluded from real services; preserved job references; cancellation reconciliation before slot release; conditional fencing and atomic concurrency slots; capture worker integration with explicit prerequisites; multi-locale manifests; release-bound assets; regression tests.
+- [x] Unified dashboard with twelve sections, deep links, themes, responsive layout, keyboard navigation, loading/empty/error states and explicit approval boundaries over existing services.
+- [x] Overview, applications, Prepare Release wizard, workflow monitor, approval inbox, builds, listings, assets, compliance, publishing state machine, settings readiness and activity audit.
+- [x] Frontend unit/component tests and a browser journey against a controlled backend fixture; desktop and mobile screenshots of the actual dashboard.
+- [x] GitHub Actions run 47629275776 passed actionlint, backend/Ruff/Docker builds, PostgreSQL concurrency, frontend tests/build, Compose smoke and required checks; Android acceptance skipped.
+- [ ] Live acceptance: real Android build/signing, real gameplay capture, live OpenAI generation, real Google authentication and Play Console session, and live Google Play publishing remain unverified.
 
 ## Phase 9 acceptance targets
 

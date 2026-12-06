@@ -1,8 +1,24 @@
 # Progress
 
-## Current main and Phase 9 status
+## Current main and Phase 10 status
 
-Phase 8 merged into `main` through PR #13 at `6bda81c` (main CI run 47531817811 passed: 136 backend tests passed, 4 skipped; 10 frontend tests; 2 PostgreSQL tests; Ruff, Actionlint, Docker builds, production build and Compose smoke). Phase 9 is in progress on `phase-9-autonomous-agent-orchestration`. No Google authentication, Play Console session, Publishing API mutation, real Android build, live OpenAI call or device capture has been performed.
+Phase 9 merged into `main` through PR #14 at `56abdde` (main CI run 47540210121 passed: 191 backend tests passed, 7 skipped; frontend, PostgreSQL, Ruff, Actionlint, Docker builds and Compose smoke passed). Phase 10 is in progress on `phase-10-unified-publishing-dashboard`. No Google authentication, Play Console session, Publishing API mutation, real Android build, real gameplay capture or live OpenAI call has been performed.
+
+### Phase 10 implementation
+
+- Task 1 orchestration fixes: AI cost authorizations bound to commit, provider/model, confirmed-fact fingerprint and per-generation ceiling, with fresh authorization after any change or source invalidation; simulated applications (new `applications.simulated` flag, migration `20261205_0013`) fully isolated from real repository, analysis, build and manifest services; simulated reports excluded from default evidence for real listings, builds and compliance; underlying job references preserved across invalidation; cancellation waits for running jobs before releasing resource slots; conditional-update fencing for result writes and lease recovery; atomic step slots for the concurrency limit; gameplay capture through the existing capture worker with explicit APK/device/scenario and pausing on missing prerequisites; one approved listing per locale in release manifests; release-bound creative assets; public capture endpoint rejects worker-only fields.
+- Dashboard APIs: overview metrics with navigation links, application summaries, environment readiness (not configured / configured / tested / independently verified, no secrets or key paths), searchable activity feed with sanitized JSON/text export.
+- Unified dashboard: twelve-section shell with deep links, persistent application context, system/light/dark themes, responsive and keyboard-accessible layout; overview, application cards and workspaces, eight-step Prepare Release wizard, SVG workflow monitor, approval inbox, builds with validator results and signing profiles, listing review (counters, preview, comparison, localization editor), provenance-labelled asset gallery with release ordering, compliance checklist, publishing state machine, activity audit and settings. Earlier workspaces are reused inside the new pages.
+- Fixed: publishing manifest form sent analysis job ids instead of report ids; oversized listing edits returned 500 instead of 422; asset approve button allowed duplicate submissions.
+
+### Phase 10 validation status
+
+- Local Python 3.13: backend 208 passed, 6 skipped (real Android build gate, Windows symlink privilege, four PostgreSQL-only tests); Ruff passed; Alembic head `20261205_0013`.
+- Frontend: Vitest 29 passed (7 files); TypeScript and production build passed.
+- Browser journey `frontend/e2e/dashboard_e2e.py` passed in operator-approved Chromium against the controlled fixture backend: sign-in, simulated application, wizard, workflow gates, listing approval, asset approval and ordering, compliance confirmation, approval inbox, completed dry run, publishing/builds/overview/activity/settings, light theme persistence and mobile navigation, with no browser errors and no unexpected HTTP errors. Nineteen real screenshots are in `docs/screenshots/phase10/`.
+- GitHub Actions run 47629275776 on `cefc33e` passed backend tests/Ruff/Docker builds, Actionlint, PostgreSQL migration plus lease and orchestration claim-race tests, frontend tests/build, Compose smoke and required checks; Android build acceptance was skipped (approved inputs absent). The previous run (47628834357) failed only the PostgreSQL claim-race test, which started a simulated run for a real application that Phase 10 now correctly refuses; the test was corrected and the PostgreSQL job now annotates failures.
+
+## Phase 9 — Autonomous agent orchestration (merged through PR #14)
 
 ### Phase 9 implementation
 

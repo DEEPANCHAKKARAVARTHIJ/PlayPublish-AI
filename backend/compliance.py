@@ -425,7 +425,9 @@ def create_compliance_report(application_id: str, payload: ComplianceStart, db: 
     facts_input = _safe_json(payload.confirmed_facts)
     if any(not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{0,79}", key) for key in facts_input):
         raise HTTPException(status_code=422, detail="Confirmed fact keys must be simple identifiers")
-    analysis = db.scalar(select(AnalysisReport).where(AnalysisReport.application_id == application_id).order_by(AnalysisReport.created_at.desc()))
+    from backend.api.routes import real_evidence_filter
+
+    analysis = db.scalar(select(AnalysisReport).where(AnalysisReport.application_id == application_id, real_evidence_filter(app)).order_by(AnalysisReport.created_at.desc()))
     build_sha = None
     if payload.build_artifact_id:
         artifact = db.scalar(select(BuildArtifact).join(BuildJob, BuildArtifact.job_id == BuildJob.id).where(BuildArtifact.id == payload.build_artifact_id, BuildJob.application_id == application_id))
@@ -567,7 +569,10 @@ def _report_json(db: Session, report: ComplianceReport) -> dict:
     approval = db.scalar(select(ComplianceApproval).where(ComplianceApproval.report_id == report.id))
     sdk_rows = list(db.scalars(select(SdkDisclosureRecord).where(SdkDisclosureRecord.report_id == report.id)))
     findings = list(db.scalars(select(ComplianceFindingRecord).where(ComplianceFindingRecord.report_id == report.id)))
-    latest_analysis = db.scalar(select(AnalysisReport).where(AnalysisReport.application_id == report.application_id).order_by(AnalysisReport.created_at.desc()))
+    from backend.api.routes import real_evidence_filter
+
+    owner = db.get(Application, report.application_id)
+    latest_analysis = db.scalar(select(AnalysisReport).where(AnalysisReport.application_id == report.application_id, real_evidence_filter(owner)).order_by(AnalysisReport.created_at.desc()))
     live_fingerprint = _current_report_fingerprint(db, report)
     stale = bool(approval and (approval.evidence_fingerprint != live_fingerprint or
                               (latest_analysis is not None and latest_analysis.id != report.analysis_report_id)))
