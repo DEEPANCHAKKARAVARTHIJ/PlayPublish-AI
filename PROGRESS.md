@@ -63,6 +63,26 @@ Phase 10 merged through PR #15 at `7bc2589`; post-merge main CI run 47630178419 
   - **browser-acceptance:** Playwright Chromium fixture tests that fail rather than skip, plus the 15-stage dashboard journey.
 - Documentation: security, threat model, backup and recovery, production readiness and the Phase 12 plan.
 
+### Audit follow-up
+
+- **AI cost:** a paid generation that fails at the provider now needs a fresh authorization and key.
+- **Publishing:**
+  - approvals are single use;
+  - exact track snapshot in approval previews;
+  - every approved listing locale must be in the manifest or explicitly excluded;
+  - images upload in the approved order.
+- **Browser:**
+  - single-target `upload_artifact`;
+  - live plans bound to developer and app IDs;
+  - owner-only profile directories that fail closed.
+- **Storage and builds:**
+  - asset quota checks serialized;
+  - build output re-measured after copying;
+  - AAB verification errors return 409;
+  - shared asset path checks;
+  - no adoption of a build with another signer.
+- **Validation:** local backend 287 passed, 13 skipped; Ruff clean.
+
 ### Validation (local)
 
 - **Backend:** Python 3.13 with the locked dependencies (Pillow 13.0.0, pytest 9.2.0): 283 passed, 13 skipped. Skips: 10 PostgreSQL-only tests, 2 Windows symlink-privilege tests, and the gated real Android build. Ruff passed.

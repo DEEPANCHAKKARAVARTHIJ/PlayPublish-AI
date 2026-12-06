@@ -44,7 +44,7 @@ from backend.api.schemas import (
     WorkflowRead,
     WorkflowStart,
 )
-from backend.builds.artifacts import belongs_to_build, verified_path
+from backend.builds.artifacts import _storage_lock, belongs_to_build, sha256_file, verified_path
 from backend.builds.environment import detect_environment
 from backend.builds.signing import (
     generate_keystore,
@@ -310,6 +310,25 @@ def _persist_asset(db: Session, application_id: str, kind: str, data: bytes, pro
     if not target.is_relative_to(base):
         raise HTTPException(status_code=422, detail="Unsafe asset path")
     target.parent.mkdir(parents=True, exist_ok=True)
+    # Quota check and publication happen under the cross-process storage lock, so
+    # concurrent writers cannot both pass the check and exceed the quota together.
+    with _storage_lock(base):
+        _write_asset_locked(base, target, data)
+    if sha256_file(target) != digest:
+        raise HTTPException(status_code=409, detail="Immutable asset collision failed integrity verification")
+    job = AssetGenerationJob(application_id=application_id, status="completed")
+    db.add(job)
+    db.flush()
+    record = AssetVersion(application_id=application_id, job_id=job.id, kind=kind,
+                          relative_path=name, sha256=digest, size_bytes=len(data), provenance=provenance)
+    db.add(record)
+    db.flush()
+    db.commit()
+    db.refresh(record)
+    return _asset_json(record, db)
+
+
+def _write_asset_locked(base: Path, target: Path, data: bytes) -> None:
     if not target.exists():
         used = sum(item.stat().st_size for item in base.rglob("*") if item.is_file() and not item.is_symlink())
         if used + len(data) > settings.max_creative_asset_storage_mb * 1024 * 1024:
@@ -331,18 +350,6 @@ def _persist_asset(db: Session, application_id: str, kind: str, data: bytes, pro
         finally:
             if temporary_path is not None:
                 temporary_path.unlink(missing_ok=True)
-    if hashlib.sha256(target.read_bytes()).hexdigest() != digest:
-        raise HTTPException(status_code=409, detail="Immutable asset collision failed integrity verification")
-    job = AssetGenerationJob(application_id=application_id, status="completed")
-    db.add(job)
-    db.flush()
-    record = AssetVersion(application_id=application_id, job_id=job.id, kind=kind,
-                          relative_path=name, sha256=digest, size_bytes=len(data), provenance=provenance)
-    db.add(record)
-    db.flush()
-    db.commit()
-    db.refresh(record)
-    return _asset_json(record, db)
 
 
 @router.post("/applications/{application_id}/assets/generate", status_code=status.HTTP_201_CREATED)
@@ -1552,6 +1559,15 @@ def start_build(
         )
     )
     if active:
+        # Reuse only an identical request: a build with another signer must never be adopted.
+        if bool(active.sign_release) != bool(payload.sign_release) or (
+            active.signing_profile_id != payload.signing_profile_id
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="A build of this commit with a different signing configuration is already "
+                "active; wait for it or cancel it",
+            )
         return _build_json(active, db)
     attempts = (
         db.scalar(

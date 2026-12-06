@@ -119,7 +119,9 @@ def test_browser_profiles_are_owner_only_and_fail_closed(tmp_path, monkeypatch):
     directory = secure_profile_directory("profile-a")
     assert directory.is_dir()
     if os.name == "nt":
-        acl = subprocess.run(["icacls", str(directory)], capture_output=True, text=True).stdout
+        acl = subprocess.run(
+            ["icacls", str(directory)], capture_output=True, text=True, check=False
+        ).stdout
         assert "Everyone" not in acl and "BUILTIN\\Users" not in acl
     else:
         assert directory.stat().st_mode & 0o077 == 0

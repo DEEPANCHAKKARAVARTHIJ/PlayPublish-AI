@@ -176,3 +176,34 @@ def test_artifact_download_reverifies_checksum(tmp_path):
     (root / "x").mkdir(parents=True)
     (root / "x" / "release.aab").write_bytes(b"original")
     assert safe_path(root, "x/release.aab") == Path(root / "x" / "release.aab").resolve()
+
+
+def test_concurrent_asset_writes_cannot_exceed_the_quota(tmp_path, monkeypatch):
+    import threading
+
+    from backend.api.routes import _storage_lock, _write_asset_locked
+    from backend.settings import settings
+
+    monkeypatch.setattr(settings, "max_creative_asset_storage_mb", 1)
+    base = tmp_path / "assets"
+    base.mkdir()
+    payload = b"x" * (600 * 1024)  # two of these exceed the 1 MiB quota
+    results: list[int] = []
+    gate = threading.Barrier(4)
+
+    def write(index):
+        gate.wait()
+        try:
+            with _storage_lock(base):
+                _write_asset_locked(base, base / f"asset-{index}.png", payload)
+            results.append(201)
+        except HTTPException as exc:
+            results.append(exc.status_code)
+
+    threads = [threading.Thread(target=write, args=(index,)) for index in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(results) == [201, 413, 413, 413]
+    assert sum(item.stat().st_size for item in base.glob("asset-*.png")) <= 1024 * 1024

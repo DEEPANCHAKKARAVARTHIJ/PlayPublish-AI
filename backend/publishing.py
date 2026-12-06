@@ -743,6 +743,17 @@ def _completed_edit_operations(db: Session, edit: PlayEditSession) -> set[str]:
     return completed
 
 
+def _asset_file_valid(asset: AssetVersion) -> bool:
+    """Containment, symlink and streamed checksum checks shared with asset downloads."""
+    from backend.api.routes import _asset_path
+
+    try:
+        path = _asset_path(asset)
+    except (HTTPException, RuntimeError):
+        return False
+    return path.is_file() and sha256_file(path) == asset.sha256
+
+
 def _require_upload_order(
     db: Session, edit: PlayEditSession, manifest: ReleaseManifest, operation_payload: dict
 ) -> None:
@@ -1257,23 +1268,20 @@ def _manifest_ready(
             raise HTTPException(
                 status_code=409, detail="Unverified gameplay captures cannot enter a live release"
             )
-        configured = Path(settings.creative_asset_dir).resolve()
-        path = (configured / asset.relative_path).resolve()
-        if (
-            not path.is_relative_to(configured)
-            or not path.is_file()
-            or hashlib.sha256(path.read_bytes()).hexdigest() != asset.sha256
-        ):
+        if not _asset_file_valid(asset):
             raise HTTPException(
                 status_code=409,
                 detail="Creative asset is missing or failed SHA-256 integrity verification",
             )
         selected_assets.append(asset)
     artifact_root = Path(settings.build_artifact_dir).expanduser()
-    if (
-        not build
-        or not verified_path(artifact_root, artifact.relative_path, artifact.sha256).is_file()
-    ):
+    try:
+        artifact_ok = bool(build) and verified_path(
+            artifact_root, artifact.relative_path, artifact.sha256
+        ).is_file()
+    except RuntimeError:  # missing, modified, symlinked or escaping artifact files
+        artifact_ok = False
+    if not artifact_ok:
         raise HTTPException(
             status_code=409, detail="AAB could not be verified in immutable artifact storage"
         )
@@ -2843,13 +2851,11 @@ def preview_image_sync(
         raise HTTPException(
             status_code=422, detail="Image type does not match the approved asset category"
         )
-    asset_path = (Path(settings.creative_asset_dir).resolve() / asset.relative_path).resolve()
-    if (
-        not asset_path.is_relative_to(Path(settings.creative_asset_dir).resolve())
-        or not asset_path.is_file()
-        or hashlib.sha256(asset_path.read_bytes()).hexdigest() != asset.sha256
-        or not verify_asset(asset_path.read_bytes(), asset.kind)["valid"]
-    ):
+    from backend.api.routes import _asset_path
+
+    if not _asset_file_valid(asset) or not verify_asset(
+        _asset_path(asset).read_bytes(), asset.kind
+    )["valid"]:
         raise HTTPException(
             status_code=409, detail="Approved image asset failed integrity or image validation"
         )
@@ -3508,13 +3514,13 @@ def execute_publishing_operation(db: Session, job: PublishingJob, manifest: Rele
                 "image_type"
             ) not in allowed_image_types.get(asset.kind, set()):
                 raise GooglePlayError("image_type", "Unsupported Google Play image type.")
-            asset_path = (
-                Path(settings.creative_asset_dir).resolve() / asset.relative_path
-            ).resolve()
-            if (
-                not asset_path.is_relative_to(Path(settings.creative_asset_dir).resolve())
-                or not asset_path.is_file()
-            ):
+            from backend.api.routes import _asset_path
+
+            try:
+                asset_path = _asset_path(asset)
+            except (HTTPException, RuntimeError):
+                asset_path = None
+            if asset_path is None or not asset_path.is_file():
                 raise GooglePlayError(
                     "asset_integrity", "Store asset is missing or outside immutable storage."
                 )

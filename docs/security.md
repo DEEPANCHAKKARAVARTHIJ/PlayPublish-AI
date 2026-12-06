@@ -43,6 +43,11 @@ Safe loopback development: plain HTTP on `127.0.0.1`/`localhost` works because `
 - **Uncertain mutations.** An uncertain Google Play mutation blocks its edit and the shared package lease. No further operation, including commit, can be enqueued on that edit until the developer reconciles it. Reconciling an uncertain `create_edit` frees the connection's edit slot.
 - **Pre-request failures.** A check that fails before any request is sent (approval expired, manifest stale, lease lost) is recorded as a definite failure, not as unknown.
 - **Manifest binding.** Edits created for another release manifest cannot be reused.
+- **Single-use approvals.** Each publishing approval authorizes exactly one operation: it is consumed atomically when the job is enqueued and re-checked at execution.
+- **Exact previews.** Track-update previews bind the exact snapshot that is executed.
+- **Complete manifests.** Every approved listing locale is included or explicitly excluded, and images upload in the approved order.
+- **Browser identity.** Live mutating browser plans name the Play Console developer and app IDs, bound into the approved fingerprint and checked before every mutation.
+- **Browser profiles.** Profiles are owner-only and fail closed.
 - **Production.** Production publishing stays disabled: the internal track only, plus the live package allowlist.
 - **Browser evidence.** A screenshot is withheld when a visible embedded frame is present, or when the page URL, mask regions, password fields or sensitivity change during inspection or capture. Authentication pages are never captured.
 - **Browser shutdown.** Browser sessions are closed by the worker thread that owns them. A failing close does not leave the other sessions open.
