@@ -31,8 +31,9 @@ PlayPublish AI is suitable for **internal-testing use by one developer on a loop
 | pip-audit (`requirements/runtime.lock`, `dev.lock`) | **0 known vulnerabilities** after upgrading Pillow 11.3.0 → 13.0.0 (76 advisories fixed, image parsing of untrusted uploads and device screenshots) and pytest 8.4.2 → 9.2.0 (1 advisory, test-only). The full suite passes on both. |
 | npm audit (dashboard) | **0 vulnerabilities** (0 low, moderate, high or critical) |
 | bandit (medium+) | **0 open findings**. 7 reviewed: 3 container-internal `/tmp` tmpfs mounts (false positives), 2 XML parses guarded by DOCTYPE/ENTITY rejection, 1 quoted SQLite identifier from `sqlite_master`, 1 SHA-1 identifier now `usedforsecurity=False`. |
-| gitleaks (full history) | Runs in CI only (no local Docker). Result: see the CI `security` job. |
-| Trivy (API and dashboard images) | Runs in CI only. Fails on fixable HIGH/CRITICAL. Result: see the CI `security` job. |
+| gitleaks (full history, CI) | **No leaks**. One earlier finding was a deliberately fake benchmark secret in `scripts/perf_dashboard.py`. The script now generates random throwaway values, and that exact fake value is allowlisted because it remains in commit `70aaa6c`. |
+| Trivy (API and dashboard images, CI) | **0 fixable HIGH/CRITICAL** in run 47658276371. The first scan found 7 fixable HIGH findings (OpenSSL CVE-2026-107494 and a second OpenSSL CVE, plus zstd CVE-2026-124851) in the Debian base layer of the API image. The images now apply distribution security updates at build time. Python packages in the image: 0. |
+| CycloneDX SBOMs (CI) | Python runtime, dashboard npm tree, and both images; uploaded as the `sbom-<run id>` artifact (14-30 day retention). |
 
 ## Unresolved items and accepted risks
 

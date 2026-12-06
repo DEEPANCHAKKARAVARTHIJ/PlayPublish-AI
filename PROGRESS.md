@@ -73,6 +73,19 @@ Phase 10 merged through PR #15 at `7bc2589`; post-merge main CI run 47630178419 
   - npm audit: 0;
   - bandit medium+: 0 open, 7 reviewed.
 
+### Validation (GitHub Actions run 47658276371, all required jobs passed)
+
+| Job | Result |
+| --- | --- |
+| backend | 282 passed, 14 skipped; Ruff passed; Docker builds passed |
+| postgres | 10 PostgreSQL tests passed (migrations, login-limit races, worker claim races and fencing, lease and orchestration races) |
+| frontend | 34 tests passed, build passed |
+| browser-acceptance | 36 Chromium fixture/redaction/isolation tests passed, 1 PostgreSQL-only skip; the dashboard journey passed |
+| security | pip-audit 0, npm audit 0, bandit 0, gitleaks no leaks, Trivy 0 fixable HIGH/CRITICAL, SBOMs uploaded |
+| compose-smoke | Passed: cookie login, CSRF refusal, API token, CSP header, non-root API container |
+| actionlint, required-checks | Passed |
+| android-build-integration | Skipped: approved fixture and toolchain variables are not configured |
+
 ## Current main and Phase 10 status
 
 Phase 9 merged into `main` through PR #14 at `56abdde` (main CI run 47540210121 passed: 191 backend tests passed, 7 skipped; frontend, PostgreSQL, Ruff, Actionlint, Docker builds and Compose smoke passed). Phase 10 is in progress on `phase-10-unified-publishing-dashboard`. No Google authentication, Play Console session, Publishing API mutation, real Android build, real gameplay capture or live OpenAI call has been performed.
