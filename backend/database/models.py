@@ -947,6 +947,8 @@ class PublishingApproval(Base):
     developer_authorized: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     external_change_preview: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Single use: set atomically when a job is enqueued under this approval.
+    consumed_by_job_id: Mapped[str | None] = mapped_column(String(36))
     approved_by: Mapped[str] = mapped_column(String(120), nullable=False)
     approved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
@@ -1531,3 +1533,41 @@ class OrchestrationCheckpoint(Base):
     state_snapshot: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class AuthSession(Base):
+    """Server-side, revocable session. Only a SHA-256 hash of the secret token is stored."""
+
+    __tablename__ = "auth_sessions"
+    __table_args__ = (
+        Index("ix_auth_sessions_username", "username"),
+        Index("ix_auth_sessions_absolute_expiry", "absolute_expires_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    # "browser" sessions use an HttpOnly cookie and CSRF tokens; "api" sessions are
+    # bearer tokens for non-browser clients and are never accepted from a cookie.
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    username: Mapped[str] = mapped_column(String(120), nullable=False)
+    client_ip: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    idle_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    absolute_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    # A rotated session stays valid only for a short grace period so in-flight requests finish.
+    rotated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revoked_reason: Mapped[str | None] = mapped_column(String(40))
+
+
+class AuthRateLimit(Base):
+    """Fixed-window login attempt counter shared by every backend process."""
+
+    __tablename__ = "auth_rate_limits"
+    __table_args__ = (Index("ix_auth_rate_limits_window_end", "window_ends_at"),)
+
+    bucket: Mapped[str] = mapped_column(String(80), primary_key=True)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    window_started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    window_ends_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

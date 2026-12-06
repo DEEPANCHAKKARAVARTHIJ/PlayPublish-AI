@@ -8,9 +8,24 @@ All configuration is read by the backend from environment variables or an untrac
 | --- | --- |
 | `APP_USERNAME` | Local sign-in user (default `developer`). |
 | `APP_PASSWORD` | Local sign-in password, at least 12 characters. |
-| `APP_AUTH_SECRET` | Session signing secret, at least 32 random characters. |
+| `APP_AUTH_SECRET` | HMAC key for CSRF tokens and device cookies, at least 32 random characters. Rotating it invalidates CSRF tokens and device cookies. |
 | `DATABASE_URL` | Defaults to SQLite `sqlite:///./playpublish.db`; use `postgresql+psycopg://…` for PostgreSQL. Migrations run at startup. |
-| `CORS_ORIGINS` | Comma-separated dashboard origins allowed to call the API. |
+| `CORS_ORIGINS` | Comma-separated exact dashboard origins allowed to call the API with credentials (`*` is ignored). |
+
+## Sessions and web protection (Phase 11)
+
+| Variable | Purpose |
+| --- | --- |
+| `SESSION_IDLE_MINUTES`, `SESSION_ABSOLUTE_HOURS` | Idle timeout (30) and absolute lifetime (12) of every session. |
+| `SESSION_COOKIE_SECURE` | `auto` (Secure over HTTPS), `true` (required beyond loopback) or `false`. |
+| `API_TOKEN_AUTH_ENABLED` | Allow `POST /auth/token` bearer tokens for non-browser clients (default `true`). |
+| `LOGIN_CLIENT_LIMIT`, `LOGIN_CLIENT_WINDOW_SECONDS` | Failed-login allowance per client address (10 per 5 minutes). |
+| `LOGIN_ACCOUNT_LIMIT`, `LOGIN_ACCOUNT_WINDOW_SECONDS` | Account-wide allowance (50 per 15 minutes); recognised developer browsers are exempt. |
+| `TRUSTED_PROXIES` | Proxy IPs/CIDRs whose forwarded headers are trusted. Empty by default. |
+| `ALLOWED_HOSTS` | Host header allowlist. |
+| `MAX_REQUEST_BODY_MB` | Upload size limit (default 32); JSON bodies are limited to 2 MiB. |
+| `EXPOSE_API_DOCS` | Serve OpenAPI and docs at `/api/docs` (default off). |
+| `SIGNING_SECRET_BINDINGS` | JSON binding `PLAYPUBLISH_SIGNING_*` references to application IDs or package names. |
 
 ## GitHub
 

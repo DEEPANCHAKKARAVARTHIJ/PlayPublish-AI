@@ -1,6 +1,6 @@
 # PlayPublish AI
 
-Local-first workspace for preparing Android game releases for Google Play. Phase 9 orchestration merged into `main` through PR #14 at `56abdde`. Phase 10 (unified publishing dashboard and targeted orchestration fixes) is in development on `phase-10-unified-publishing-dashboard`. Real Android builds, real gameplay captures, live OpenAI generation and live Google Play publishing remain unverified; no Google authentication, Play Console session or publishing mutation has been performed. Nothing in the application publishes automatically.
+Local-first workspace for preparing Android game releases for Google Play. Phase 10 (unified publishing dashboard) merged into `main` through PR #15 at `7bc2589`. Phase 11 (security, reliability and performance hardening for internal-testing acceptance) is in development on `phase-11-security-reliability-optimization`. Real Android builds, real gameplay captures, live OpenAI generation and live Google Play publishing remain unverified; no Google authentication, Play Console session or publishing mutation has been performed. Nothing in the application publishes automatically.
 
 ## Requirements
 
@@ -20,7 +20,7 @@ Set a unique `APP_PASSWORD` (at least 12 characters) and a generated `APP_AUTH_S
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -e ".[dev]"
-uvicorn backend.main:app --host 127.0.0.1 --port 8000 --reload
+uvicorn backend.main:app --host 127.0.0.1 --port 8000 --reload --no-proxy-headers
 ```
 
 In another terminal:
@@ -31,7 +31,7 @@ npm ci
 npm run dev
 ```
 
-Open `http://127.0.0.1:5173`. API docs are at `http://127.0.0.1:8000/docs`; `/api/v1/health` is public. The local bearer session expires after eight hours. Failed login attempts are rate limited.
+Open `http://localhost:5173`; use the same host name as the API. Sign-in creates an HttpOnly cookie session with CSRF protection. Sessions expire after 30 minutes idle or 12 hours in total. Failed sign-ins are rate limited in the database. Non-browser clients use `POST /api/v1/auth/token`. `/api/v1/health` is public. Interactive API docs are off unless `EXPOSE_API_DOCS=true`, which serves them at `/api/docs`. See [docs/security.md](docs/security.md).
 
 SQLite at `playpublish.db` is the default. For PostgreSQL, set `DATABASE_URL`, for example `postgresql+psycopg://user:password@localhost:5432/playpublish`. Alembic upgrades run at startup and preserve existing application data. Downgrading the initial/analysis schemas is disabled to prevent destructive data loss.
 
@@ -43,6 +43,18 @@ Artifact storage uses immutable app/job/checksum paths, download-time SHA-256 ve
 
 The Docker Compose API image intentionally has no Docker CLI/socket mount, so it can report the build environment but cannot launch build containers. To use builds, run the backend on a trusted host that has Docker installed and can access the pre-provisioned worker image. This keeps the Docker control socket away from the application and repository build process.
 
+## Phase 11 security and operations
+
+- **Security:**
+  - [docs/security.md](docs/security.md): controls, sessions, signing secrets, supply chain and recommended branch protection.
+  - [docs/threat-model.md](docs/threat-model.md): assets, trust boundaries and threats.
+- **Operations:** [docs/backup-and-recovery.md](docs/backup-and-recovery.md) covers `python -m backend.maintenance backup|verify|restore|integrity|cleanup|reset-login-limits`.
+- **Readiness:**
+  - [docs/production-readiness.md](docs/production-readiness.md): what is verified, scan results and accepted risks.
+  - [docs/phase12-acceptance-plan.md](docs/phase12-acceptance-plan.md) and `python scripts/phase12_readiness.py`: read-only readiness diagnostics for real Android acceptance.
+- **Performance:** [docs/performance/README.md](docs/performance/README.md) has before/after measurements, reproducible with `python scripts/perf_dashboard.py`.
+- **Dependencies:** pinned with hashes in `requirements/*.lock`. The container and CI install with `pip install --require-hashes -r requirements/runtime.lock` (or `dev.lock`).
+
 ## Docker Compose
 
 Set `APP_PASSWORD`, `APP_AUTH_SECRET`, and optionally `GITHUB_TOKEN` in `.env`, then run:
@@ -51,7 +63,7 @@ Set `APP_PASSWORD`, `APP_AUTH_SECRET`, and optionally `GITHUB_TOKEN` in `.env`, 
 docker compose up --build
 ```
 
-Dashboard: `http://127.0.0.1:8080`. API: `http://127.0.0.1:8000`. Published ports bind to loopback. CORS allows the dashboard on both `localhost` and `127.0.0.1`.
+Dashboard: `http://localhost:8080`. API: `http://localhost:8000`. Published ports bind to loopback. The API container runs as UID 10001. If a `playpublish-data` volume was created by an earlier image, fix its ownership once with `docker compose run --rm --user root api chown -R 10001:10001 /data`.
 
 ## Connect and analyze a repository
 

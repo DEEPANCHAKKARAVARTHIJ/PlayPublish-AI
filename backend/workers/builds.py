@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -13,6 +14,7 @@ from backend.builds.environment import detect_environment
 from backend.builds.source import BuildSourceError, acquire_repository
 from backend.database.models import (
     AnalysisReport,
+    Application,
     BuildArtifact,
     BuildJob,
     RepositoryConnection,
@@ -21,6 +23,9 @@ from backend.database.models import (
 from backend.integrations.github import GitHubClient, GitHubError, configured_client
 from backend.settings import settings
 
+# A build whose worker died this many times is failed, not reclaimed forever.
+MAX_CLAIMS = 3
+logger = logging.getLogger(__name__)
 LEASE_SECONDS = 60
 MAX_LOG_CHARS = 250_000
 
@@ -52,6 +57,36 @@ def _discard_generated(generated: list[dict], factory: sessionmaker) -> None:
             parent = parent.parent
 
 
+def protected_artifacts(db) -> set[str]:
+    """IDs and checksums of artifacts that release evidence still depends on.
+
+    Retention never deletes an artifact referenced by a release manifest, a compliance
+    report, a capture, a publishing or browser job, or a valid orchestration reference.
+    """
+    from backend.database.models import (
+        CaptureJob,
+        ComplianceReport,
+        OrchestrationArtifactRef,
+        ReleaseManifest,
+    )
+
+    protected: set[str] = set()
+    protected.update(filter(None, db.scalars(select(ReleaseManifest.artifact_id))))
+    protected.update(filter(None, db.scalars(select(ComplianceReport.build_artifact_sha256))))
+    protected.update(filter(None, db.scalars(select(CaptureJob.artifact_sha256))))
+    protected.update(
+        filter(
+            None,
+            db.scalars(
+                select(OrchestrationArtifactRef.ref_id).where(
+                    OrchestrationArtifactRef.valid.is_(True)
+                )
+            ),
+        )
+    )
+    return protected
+
+
 def _expired(value: datetime | None, now: datetime) -> bool:
     if value is None:
         return False
@@ -66,15 +101,18 @@ def _heartbeat(factory: sessionmaker, job_id: str, worker_id: str) -> threading.
     def run() -> None:
         while not stop.wait(15):
             now = datetime.now(UTC)
-            with factory() as db:
-                job = db.get(BuildJob, job_id)
-                if not job or job.worker_id != worker_id or job.status != "running":
-                    return
-                if _expired(job.deadline_at, now):
-                    job.cancel_requested = True
-                job.heartbeat_at = now
-                job.lease_expires_at = now + timedelta(seconds=LEASE_SECONDS)
-                db.commit()
+            try:
+                with factory() as db:
+                    job = db.get(BuildJob, job_id)
+                    if not job or job.worker_id != worker_id or job.status != "running":
+                        return
+                    if _expired(job.deadline_at, now):
+                        job.cancel_requested = True
+                    job.heartbeat_at = now
+                    job.lease_expires_at = now + timedelta(seconds=LEASE_SECONDS)
+                    db.commit()
+            except Exception:
+                logger.warning("Build heartbeat failed; retrying", exc_info=True)
 
     threading.Thread(target=run, name=f"build-heartbeat-{job_id[:8]}", daemon=True).start()
     return stop
@@ -100,15 +138,27 @@ def _claim(factory: sessionmaker, worker_id: str) -> str | None:
         if not job:
             return None
         job_id = job.id
-        if _expired(job.deadline_at, now):
+        reclaim = job.status == "running"
+        if _expired(job.deadline_at, now) or (reclaim and job.attempt_count >= MAX_CLAIMS):
             job.status = "failed"
-            job.error_category = "timeout"
-            job.error = "Build exceeded its execution deadline."
-            job.progress = "Build deadline exceeded"
+            job.error_category = "timeout" if _expired(job.deadline_at, now) else "worker_lost"
+            job.error = (
+                "Build exceeded its execution deadline."
+                if _expired(job.deadline_at, now)
+                else "Build worker stopped repeatedly; the build was not retried again."
+            )
+            job.progress = "Build stopped"
             job.worker_id = None
             job.lease_expires_at = None
             db.commit()
+            stop_orphaned_builds(job_id)
             return "handled"
+        # A reclaimed build keeps its original deadline; restarts never extend it.
+        deadline = (
+            job.deadline_at
+            if reclaim and job.deadline_at
+            else now + timedelta(seconds=settings.build_timeout_seconds)
+        )
         claimed = db.execute(
             update(BuildJob)
             .where(
@@ -128,11 +178,13 @@ def _claim(factory: sessionmaker, worker_id: str) -> str | None:
                 worker_id=worker_id,
                 heartbeat_at=now,
                 lease_expires_at=now + timedelta(seconds=LEASE_SECONDS),
-                deadline_at=now + timedelta(seconds=settings.build_timeout_seconds),
+                deadline_at=deadline,
                 error=None,
                 error_category=None,
                 updated_at=now,
             )
+            # SQLite returns naive datetimes; never evaluate the WHERE clause in Python.
+            .execution_options(synchronize_session=False)
         )
         if claimed.rowcount != 1:
             db.rollback()
@@ -228,7 +280,10 @@ def process_queued_build(
                 profile = db.get(SigningProfile, job.signing_profile_id)
                 if not profile or profile.application_id != job.application_id:
                     raise BuildEngineError("signing", "Selected signing profile is unavailable.")
+                application = db.get(Application, job.application_id)
                 captured["signing_profile"] = {
+                    "application_id": profile.application_id,
+                    "package_name": application.package_name if application else None,
                     "keystore_path": profile.keystore_path,
                     "keystore_root": str(Path(settings.signing_profile_dir).expanduser()),
                     "key_alias": profile.key_alias,
@@ -383,16 +438,23 @@ class BuildWorker:
                 )
             )
             db.commit()
-        self._cleanup_artifacts()
+        try:
+            self._cleanup_artifacts()
+        except Exception:
+            logger.exception("Artifact retention cleanup failed; artifacts were kept")
         self.thread = threading.Thread(target=self._run, name="playpublish-build", daemon=True)
         self.thread.start()
 
     def _run(self) -> None:
         while not self.stopped.is_set():
-            if not process_queued_build(
-                self.factory, worker_id=self.worker_id, stop_event=self.stopped
-            ):
-                self.stopped.wait(0.5)
+            try:
+                if not process_queued_build(
+                    self.factory, worker_id=self.worker_id, stop_event=self.stopped
+                ):
+                    self.stopped.wait(0.5)
+            except Exception:
+                logger.exception("Build worker iteration failed; continuing")
+                self.stopped.wait(2)
 
     def _cleanup_artifacts(self) -> None:
         from backend.builds.artifacts import cleanup_orphaned_files, safe_path
@@ -403,22 +465,29 @@ class BuildWorker:
         with self.factory() as db:
             rows = list(db.scalars(select(BuildArtifact)))
             cutoff = datetime.now(UTC) - timedelta(days=settings.artifact_retention_days)
+            protected = protected_artifacts(db)
             referenced: set[str] = set()
+            expired: list[str] = []
             for artifact in rows:
                 created = artifact.created_at
                 if created.tzinfo is None:
                     created = created.replace(tzinfo=UTC)
-                if created < cutoff:
-                    try:
-                        path = safe_path(root, artifact.relative_path)
-                    except (OSError, ValueError, RuntimeError):
-                        path = None
-                    if path and path.is_file():
-                        path.unlink(missing_ok=True)
+                if created < cutoff and not (
+                    artifact.id in protected or artifact.sha256 in protected
+                ):
+                    expired.append(artifact.relative_path)
                     db.delete(artifact)
                 else:
                     referenced.add(artifact.relative_path)
+            # Rows are removed first; files are unlinked only after the commit succeeds.
             db.commit()
+        for relative_path in expired:
+            try:
+                path = safe_path(root, relative_path)
+            except (OSError, ValueError, RuntimeError):
+                continue
+            if path.is_file():
+                path.unlink(missing_ok=True)
         cleanup_orphaned_files(
             root,
             referenced,

@@ -46,10 +46,16 @@ def test_real_public_android_repository_builds_validated_apk_and_aab(
     assert is_immutable_image_reference(settings.build_validator_image)
     artifact_output = Path(os.environ.get("ANDROID_ACCEPTANCE_ARTIFACTS", tmp_path / "acceptance"))
     artifact_output.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setenv("PLAYPUBLISH_TEST_STORE_PASS", secrets.token_urlsafe(24))
-    monkeypatch.setenv("PLAYPUBLISH_TEST_KEY_PASS", secrets.token_urlsafe(24))
+    monkeypatch.setenv("PLAYPUBLISH_SIGNING_TEST_STORE", secrets.token_urlsafe(24))
+    monkeypatch.setenv("PLAYPUBLISH_SIGNING_TEST_KEY", secrets.token_urlsafe(24))
     monkeypatch.setattr(settings, "build_artifact_dir", str(tmp_path / "artifacts"))
     monkeypatch.setattr(settings, "signing_profile_dir", str(tmp_path / "signing"))
+    # Acceptance-only wildcard binding (never allowed when APP_ENV=production).
+    monkeypatch.setattr(
+        settings,
+        "signing_secret_bindings",
+        '{"PLAYPUBLISH_SIGNING_TEST_STORE": ["*"], "PLAYPUBLISH_SIGNING_TEST_KEY": ["*"]}',
+    )
     database = tmp_path / "acceptance.db"
     application = create_app(
         database_url=f"sqlite:///{database.as_posix()}",
@@ -60,7 +66,7 @@ def test_real_public_android_repository_builds_validated_apk_and_aab(
 
     with TestClient(application) as client:
         token = client.post(
-            "/api/v1/auth/login",
+            "/api/v1/auth/token",
             json={"username": "acceptance", "password": "acceptance-only-password"},
         ).json()["access_token"]
         headers = {"Authorization": f"Bearer {token}"}
@@ -111,8 +117,8 @@ def test_real_public_android_repository_builds_validated_apk_and_aab(
             json={
                 "name": "Disposable CI test key",
                 "key_alias": "fixture-upload",
-                "store_password_env": "PLAYPUBLISH_TEST_STORE_PASS",
-                "key_password_env": "PLAYPUBLISH_TEST_KEY_PASS",
+                "store_password_env": "PLAYPUBLISH_SIGNING_TEST_STORE",
+                "key_password_env": "PLAYPUBLISH_SIGNING_TEST_KEY",
                 "test_only": True,
             },
         )
@@ -229,7 +235,7 @@ def test_real_public_android_repository_builds_validated_apk_and_aab(
         headers = {
             "Authorization": "Bearer "
             + client.post(
-                "/api/v1/auth/login",
+                "/api/v1/auth/token",
                 json={"username": "acceptance", "password": "acceptance-only-password"},
             ).json()["access_token"]
         }

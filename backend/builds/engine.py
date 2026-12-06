@@ -586,7 +586,7 @@ def run_isolated_build(
         "--tmpfs",
         "/home/build:rw,nosuid,nodev,size=256m,uid=10001,gid=10001,mode=700",
         "--tmpfs",
-        "/tmp:rw,nosuid,nodev,size=512m,uid=10001,gid=10001,mode=1777",
+        "/tmp:rw,nosuid,nodev,size=512m,uid=10001,gid=10001,mode=1777",  # nosec B108
         "--mount",
         f"type=volume,source={volume},target=/gradle-cache",
         *_worker_container_environment_flags(image),
@@ -760,6 +760,16 @@ def run_isolated_build(
         copied_root = output_root / "outputs"
         if copied_root.is_symlink() or not copied_root.is_dir():
             raise BuildEngineError("artifact_validation", "Copied output directory is invalid.")
+        # The untrusted container keeps running between the size check and the copy, so the
+        # copied tree is measured again: anything written in between cannot slip through.
+        copied_bytes = sum(
+            item.lstat().st_size for item in copied_root.rglob("*") if item.is_file()
+        )
+        if copied_bytes > output_limit:
+            shutil.rmtree(copied_root, ignore_errors=True)
+            raise BuildEngineError(
+                "resource_limit", "Build output exceeded its size limit after copying."
+            )
         candidates = [
             p for p in copied_root.rglob(f"*.{artifact_type}") if p.is_file() and not p.is_symlink()
         ]

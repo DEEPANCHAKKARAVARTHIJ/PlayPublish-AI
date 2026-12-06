@@ -235,7 +235,10 @@ class OrchestrationEngine:
                 agent_key=spec["agent"],
                 name=spec["name"],
                 order_index=index,
-                optional=spec["optional"],
+                optional=spec["optional"]
+                and not (
+                    key == "capture_gameplay" and options.get("gameplay_capture") == "required"
+                ),
                 state="waiting_dependencies",
                 max_attempts=policy.retry.max_attempts,
                 timeout_seconds=policy.timeout_seconds,
@@ -1057,6 +1060,10 @@ class OrchestrationEngine:
                     step.state = "queued"
                     step.next_attempt_at = now + timedelta(seconds=delay)
                     execution_outcome = "retry_scheduled"
+                    if step.external_kind and step.external_id:
+                        # A retry starts a fresh service job; the terminal one stays recorded.
+                        self._record_job_ref(db, run, step, step.external_kind, step.external_id)
+                        step.external_kind = step.external_id = None
                     if execution:
                         execution.retry_at = step.next_attempt_at
                     self._event(

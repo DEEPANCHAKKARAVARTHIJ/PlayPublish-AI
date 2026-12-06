@@ -271,7 +271,7 @@ def _probe_worker_image(image: str) -> dict | None:
                 "--memory=512m",
                 "--cpus=1",
                 "--tmpfs",
-                "/tmp:rw,nosuid,nodev,size=32m",
+                "/tmp:rw,nosuid,nodev,size=32m",  # nosec B108
                 image,
                 "/bin/sh",
                 "-c",

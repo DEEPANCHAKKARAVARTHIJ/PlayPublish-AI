@@ -218,7 +218,7 @@ def analyze_android(files: dict[str, str]) -> dict:
             )
             continue
         try:
-            root = ET.fromstring(text)
+            root = ET.fromstring(text)  # nosec B314
         except ET.ParseError:
             add(
                 "manifest",

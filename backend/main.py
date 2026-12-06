@@ -4,6 +4,7 @@ from pathlib import Path
 from alembic.config import Config
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from sqlalchemy.orm import sessionmaker
 
 from alembic import command
@@ -14,6 +15,7 @@ from backend.database import models  # noqa: F401
 from backend.database.db import make_engine
 from backend.publishing import router as publishing_router
 from backend.security.auth import LocalAuth
+from backend.security.web import BodySizeLimitMiddleware, SecurityHeadersMiddleware
 from backend.settings import settings
 
 
@@ -116,7 +118,16 @@ def create_app(
             application.state.analysis_worker.stop()
         database_engine.dispose()
 
-    application = FastAPI(title="PlayPublish AI", version="0.2.0", lifespan=lifespan)
+    application = FastAPI(
+        title="PlayPublish AI",
+        version="0.3.0",
+        lifespan=lifespan,
+        # Interactive API documentation is opt-in (EXPOSE_API_DOCS) and still requires the
+        # deployment to be loopback-only; the schema reveals every route.
+        docs_url="/api/docs" if settings.expose_api_docs else None,
+        redoc_url=None,
+        openapi_url="/api/openapi.json" if settings.expose_api_docs else None,
+    )
     application.state.auth = local_auth
     application.state.database_url = resolved_database_url
     application.state.engine = database_engine
@@ -125,11 +136,19 @@ def create_app(
     )
     application.add_middleware(
         CORSMiddleware,
+        # Explicit origins only (never "*"): the dashboard sends the HttpOnly session cookie.
         allow_origins=settings.allowed_origins,
-        allow_credentials=False,
-        allow_methods=["GET", "POST", "PUT"],
-        allow_headers=["Content-Type", "Authorization", "Idempotency-Key"],
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "DELETE"],
+        allow_headers=["Content-Type", "Authorization", "Idempotency-Key", "X-CSRF-Token"],
+        expose_headers=["Retry-After", "Content-Disposition"],
+        max_age=600,
     )
+    application.add_middleware(
+        BodySizeLimitMiddleware, max_bytes=settings.max_request_body_mb * 1024 * 1024
+    )
+    application.add_middleware(SecurityHeadersMiddleware, hsts=settings.app_env == "production")
+    application.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.allowed_host_list)
     application.include_router(auth_router, prefix="/api/v1")
     from backend.dashboard import router as dashboard_router
 

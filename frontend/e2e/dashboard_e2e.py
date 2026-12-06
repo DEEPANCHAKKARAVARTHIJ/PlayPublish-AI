@@ -1,7 +1,7 @@
 """Browser-based dashboard journey against the controlled fixture backend.
 
 Usage (from the repository root, after an operator-approved Chromium install):
-    python frontend/e2e/dashboard_e2e.py [--screenshots docs/screenshots/phase10]
+    python frontend/e2e/dashboard_e2e.py [--screenshots docs/screenshots/phase11]
 
 Builds the production dashboard, starts the fixture backend and Vite preview, then
 drives a complete simulated user journey in Chromium with assertions at each stage
@@ -20,6 +20,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 from playwright.sync_api import Page, expect, sync_playwright
@@ -41,6 +42,12 @@ def wait_port(port: int, timeout: float = 120) -> None:
                 return
         time.sleep(0.4)
     raise RuntimeError(f"port {port} did not open")
+
+
+def api_token() -> str:
+    response = httpx.post(f"{API}/auth/token", json={"username": "developer", "password": PASSWORD})
+    response.raise_for_status()
+    return response.json()["access_token"]
 
 
 def complete_compliance(token: str, app_id: str, report_id: str) -> None:
@@ -80,6 +87,17 @@ def journey(page: Page, out: Path) -> None:
     failed_responses: list[str] = []
     page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" and "Failed to load resource" not in msg.text else None)
     page.on("response", lambda response: failed_responses.append(f"{response.status} {response.request.method} {response.url.split('/api/v1')[-1]}") if response.status >= 400 else None)
+    external: list[str] = []
+
+    def loopback_only(route):
+        host = urlsplit(route.request.url).hostname or ""
+        if host in {"127.0.0.1", "localhost"} or route.request.url.startswith(("data:", "blob:")):
+            route.continue_()
+        else:
+            external.append(host)
+            route.abort("blockedbyclient")
+
+    page.context.route("**/*", loopback_only)
 
     print("1. Sign in and empty overview")
     page.goto(UI)
@@ -148,7 +166,11 @@ def journey(page: Page, out: Path) -> None:
     shot(page, out, "desktop-07-assets")
 
     print("7. Developer confirms compliance (fixture-hosted policy), then approves")
-    token = page.evaluate("() => sessionStorage.getItem('playpublish-session')")
+    # The browser session is an HttpOnly cookie: scripts cannot read it and nothing is in storage.
+    storage = page.evaluate("() => [document.cookie, JSON.stringify(sessionStorage), JSON.stringify(localStorage)]")
+    assert "pp_session" not in storage[0] and "pps_" not in "".join(storage), storage
+    # Compliance answers are recorded by a separate non-browser API client (bearer token).
+    token = api_token()
     reports = httpx.get(f"{API}/applications/{app_id}/compliance", headers={"Authorization": f"Bearer {token}"}).json()
     complete_compliance(token, app_id, reports[0]["id"])
     page.get_by_role("navigation").get_by_role("link", name="Compliance").click()
@@ -223,16 +245,72 @@ def journey(page: Page, out: Path) -> None:
     shot(page, out, "mobile-04-approvals")
     page.set_viewport_size(DESKTOP)
 
-    unexpected = [item for item in errors if "favicon" not in item]
+    print("13. Application switching never shows another application's evidence")
+    token = api_token()
+    other = httpx.post(
+        f"{API}/applications", headers={"Authorization": f"Bearer {token}"},
+        json={"name": "Second Fixture", "repository_url": "https://github.com/example/second-fixture", "simulated": True},
+    ).json()
+    page.reload()
+    page.get_by_role("navigation").get_by_role("link", name="Creative Assets").click()
+    expect(page.get_by_role("region", name="Asset gallery").locator("figure").first).to_be_visible()
+    page.get_by_label("Application").first.select_option(other["id"])
+    expect(page.get_by_text("No assets match")).to_be_visible()
+    assert page.get_by_role("region", name="Asset gallery").locator("figure").count() == 0
+    page.get_by_role("navigation").get_by_role("link", name="Activity and Audit").click()
+    # The new application has no history yet: the scoped feed is empty, never the other app's.
+    expect(page.get_by_text("No matching activity")).to_be_visible()
+    assert "Fixture Safari:" not in page.locator("#main").inner_text()
+    shot(page, out, "desktop-16-application-switch")
+
+    print("14. Error recovery")
+    failures = {"count": 0}
+
+    def fail_once(route):
+        if failures["count"] == 0:
+            failures["count"] += 1
+            route.fulfill(status=503, content_type="application/json", body='{"detail":"Temporarily unavailable"}')
+        else:
+            route.continue_()
+
+    page.route("**/api/v1/overview", fail_once)
+    page.get_by_role("navigation").get_by_role("link", name="Overview").click()
+    expect(page.get_by_role("alert").filter(has_text="Temporarily unavailable")).to_be_visible()
+    shot(page, out, "desktop-17-error-state")
+    page.get_by_role("button", name="Retry").click()
+    expect(page.get_by_text("Artifacts awaiting validation")).to_be_visible()
+    page.unroute("**/api/v1/overview")
+    failed_responses[:] = [item for item in failed_responses if not item.startswith("503 GET /overview")]
+
+    print("15. Sessions: CSRF, logout invalidation and replay")
+    forged = page.evaluate(
+        """async api => (await fetch(api + '/applications', {method: 'POST', credentials: 'include',
+            headers: {'Content-Type': 'application/json'}, body: JSON.stringify({name: 'x', repository_url: 'https://github.com/x/y'})})).status""",
+        API,
+    )
+    assert forged == 403, f"a write without the CSRF token must be refused, got {forged}"
+    cookies = {item["name"]: item["value"] for item in page.context.cookies() if item["name"] == "pp_session"}
+    assert cookies and all(item["httpOnly"] for item in page.context.cookies() if item["name"] == "pp_session")
+    page.get_by_role("button", name="Sign out", exact=True).click()
+    expect(page.get_by_role("form", name="Sign in")).to_be_visible()
+    replay = httpx.get(f"{API}/applications", cookies=cookies)
+    assert replay.status_code == 401, f"a signed-out session cookie must not be accepted, got {replay.status_code}"
+    shot(page, out, "desktop-18-signed-out")
+    failed_responses[:] = [item for item in failed_responses if item not in {"403 POST /applications"}]
+
+    assert not external, f"requests left the loopback interface: {sorted(set(external))}"
+    unexpected = [item for item in errors if "favicon" not in item and "403" not in item]
     assert not unexpected, f"browser errors: {unexpected}"
     # A missing Google Play connection is reported as 404 by design; anything else is a defect.
-    unexpected_http = [item for item in failed_responses if not item.endswith("/google-play/connection")]
+    # The first visit checks for an existing cookie session, which is 401 when signed out.
+    expected = ("/google-play/connection", "401 GET /auth/session")
+    unexpected_http = [item for item in failed_responses if not item.endswith(expected)]
     assert not unexpected_http, f"unexpected HTTP errors: {unexpected_http}"
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--screenshots", default=str(REPO / "docs" / "screenshots" / "phase10"))
+    parser.add_argument("--screenshots", default=str(REPO / "docs" / "screenshots" / "phase11"))
     args = parser.parse_args()
     out = Path(args.screenshots)
     out.mkdir(parents=True, exist_ok=True)

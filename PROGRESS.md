@@ -1,5 +1,111 @@
 # Progress
 
+## Phase 11: security, reliability and optimization (`phase-11-security-reliability-optimization`)
+
+Phase 10 merged through PR #15 at `7bc2589`; post-merge main CI run 47630178419 passed. No Google authentication, Play Console session, Publishing API mutation, real Android build, real gameplay capture or live OpenAI call was performed in Phase 11.
+
+### Fixed security and reliability findings
+
+**Authentication and secrets**
+- The login rate limit was raceable and per-process. Attempts are now reserved atomically in the database before the password check, with client, account and device buckets and Retry-After.
+- The bearer token lived in `sessionStorage`. It is replaced by HttpOnly cookie sessions with CSRF, Origin checks, expiry, rotation and revocation; API clients use separate revocable bearer tokens.
+- Signing profiles could name any backend environment variable. They are now limited to the `PLAYPUBLISH_SIGNING_` namespace, administrator-bound per application, and run tools with a minimal environment.
+
+**Application isolation**
+- `Application.package_name` was never set, so every package guard passed. Package identity now comes from verified analysis, is immutable and exclusive, and guards fail on an unknown package.
+- Simulated applications could configure live Google Play and Console sessions. They are now refused.
+- Build and analysis retries skipped the simulated-application check.
+- Artifact paths `""` and `.` resolved to the storage root.
+
+**Publishing safety**
+- An unknown mutation did not block later operations, including commit. It now blocks the edit and the package.
+- Reconciling an uncertain `create_edit` left the edit slot wedged.
+- Pre-request check failures were recorded as unknown outcomes.
+- Edits from another manifest could be reused.
+
+**Browser evidence**
+- Screenshots could include embedded frames or a page reached by a sign-in redirect.
+- Browser sessions could be orphaned at shutdown.
+- Sign-in interruptions skipped the interrupted action.
+
+**Required gameplay capture**
+- A failed required capture satisfied its dependents.
+- An empty capture waited forever.
+- Retries re-read the dead job.
+- QA did not require approved, unmodified, commit- and APK-bound screenshots.
+
+**Workers**
+- Analysis results were not fenced.
+- Analysis and build reclaims were unbounded and reset the deadline.
+- Worker loops and heartbeats died on transient errors.
+- Reclaiming an expired job crashed on SQLite (naive/aware comparison in the claim UPDATE), affecting analysis, build and publishing workers.
+- Retention deleted artifacts still referenced by release evidence.
+
+**AI and API**
+- A paid listing generation was not re-verified against its authorization at the provider call.
+- Compliance AI facts were not redacted.
+- The API had no security headers, host allowlist or body limits, and exposed its docs.
+
+**Dashboard**
+- Duplicate, stale approval controls in Creative Assets.
+- Data from the previously selected application could render for one frame after switching.
+- Activity search covered only the newest window of each source.
+
+### Added
+
+- Activity history with database-side filters, search and keyset cursor pagination; batched summaries and overview; migration `20261206_0015` indexes.
+- Before/after measurements: `scripts/perf_dashboard.py`, results in `docs/performance/`.
+- Maintenance CLI: backup, verify, restore, integrity, cleanup and reset-login-limits.
+- `scripts/phase12_readiness.py` read-only readiness diagnostics.
+- Supply-chain controls: hash-locked dependencies, digest-pinned images, a non-root API image, SHA-pinned actions and least-privilege CI.
+- New CI jobs:
+  - **security:** pip-audit, npm audit, bandit, gitleaks, Trivy and CycloneDX SBOMs.
+  - **browser-acceptance:** Playwright Chromium fixture tests that fail rather than skip, plus the 15-stage dashboard journey.
+- Documentation: security, threat model, backup and recovery, production readiness and the Phase 12 plan.
+
+### Audit follow-up
+
+- **AI cost:** a paid generation that fails at the provider now needs a fresh authorization and key.
+- **Publishing:**
+  - approvals are single use;
+  - exact track snapshot in approval previews;
+  - every approved listing locale must be in the manifest or explicitly excluded;
+  - images upload in the approved order.
+- **Browser:**
+  - single-target `upload_artifact`;
+  - live plans bound to developer and app IDs;
+  - owner-only profile directories that fail closed.
+- **Storage and builds:**
+  - asset quota checks serialized;
+  - build output re-measured after copying;
+  - AAB verification errors return 409;
+  - shared asset path checks;
+  - no adoption of a build with another signer.
+- **Validation:** local backend 287 passed, 13 skipped; Ruff clean.
+
+### Validation (local)
+
+- **Backend:** Python 3.13 with the locked dependencies (Pillow 13.0.0, pytest 9.2.0): 283 passed, 13 skipped. Skips: 10 PostgreSQL-only tests, 2 Windows symlink-privilege tests, and the gated real Android build. Ruff passed.
+- **Frontend:** Vitest 34 passed (8 files); TypeScript and production build passed.
+- **Browser journey:** 15 stages passed in Chromium with no browser errors, no unexpected HTTP errors and no request leaving the loopback interface. Screenshots are in `docs/screenshots/phase11/`.
+- **Scans:**
+  - pip-audit: 0 vulnerabilities (after the Pillow and pytest upgrades);
+  - npm audit: 0;
+  - bandit medium+: 0 open, 7 reviewed.
+
+### Validation (GitHub Actions run 47658276371, all required jobs passed)
+
+| Job | Result |
+| --- | --- |
+| backend | 282 passed, 14 skipped; Ruff passed; Docker builds passed |
+| postgres | 10 PostgreSQL tests passed (migrations, login-limit races, worker claim races and fencing, lease and orchestration races) |
+| frontend | 34 tests passed, build passed |
+| browser-acceptance | 36 Chromium fixture/redaction/isolation tests passed, 1 PostgreSQL-only skip; the dashboard journey passed |
+| security | pip-audit 0, npm audit 0, bandit 0, gitleaks no leaks, Trivy 0 fixable HIGH/CRITICAL, SBOMs uploaded |
+| compose-smoke | Passed: cookie login, CSRF refusal, API token, CSP header, non-root API container |
+| actionlint, required-checks | Passed |
+| android-build-integration | Skipped: approved fixture and toolchain variables are not configured |
+
 ## Current main and Phase 10 status
 
 Phase 9 merged into `main` through PR #14 at `56abdde` (main CI run 47540210121 passed: 191 backend tests passed, 7 skipped; frontend, PostgreSQL, Ruff, Actionlint, Docker builds and Compose smoke passed). Phase 10 is in progress on `phase-10-unified-publishing-dashboard`. No Google authentication, Play Console session, Publishing API mutation, real Android build, real gameplay capture or live OpenAI call has been performed.

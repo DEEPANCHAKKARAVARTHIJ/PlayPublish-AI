@@ -22,7 +22,7 @@ def asset_client(tmp_path, monkeypatch):
         auth_username="developer", auth_password="test-only-password",
         auth_secret="test-only-asset-secret-that-is-long-enough-0001")
     with TestClient(app) as client:
-        token = client.post("/api/v1/auth/login", json={"username": "developer", "password": "test-only-password"}).json()["access_token"]
+        token = client.post("/api/v1/auth/token", json={"username": "developer", "password": "test-only-password"}).json()["access_token"]
         client.headers.update({"Authorization": f"Bearer {token}"})
         yield client
 
@@ -145,7 +145,7 @@ def test_asset_records_survive_server_restart(tmp_path, monkeypatch):
     app = create_app(database_url=database, auth_username="developer", auth_password="test-only-password",
         auth_secret="test-only-asset-secret-that-is-long-enough-0001")
     with TestClient(app) as first:
-        token = first.post("/api/v1/auth/login", json={"username": "developer", "password": "test-only-password"}).json()["access_token"]
+        token = first.post("/api/v1/auth/token", json={"username": "developer", "password": "test-only-password"}).json()["access_token"]
         headers = {"Authorization": f"Bearer {token}"}
         created = first.post("/api/v1/applications", headers=headers,
             json={"name": "Safari", "repository_url": "https://github.com/example/safari"}).json()
@@ -154,7 +154,7 @@ def test_asset_records_survive_server_restart(tmp_path, monkeypatch):
     restarted = create_app(database_url=database, auth_username="developer", auth_password="test-only-password",
         auth_secret="test-only-asset-secret-that-is-long-enough-0001")
     with TestClient(restarted) as second:
-        token = second.post("/api/v1/auth/login", json={"username": "developer", "password": "test-only-password"}).json()["access_token"]
+        token = second.post("/api/v1/auth/token", json={"username": "developer", "password": "test-only-password"}).json()["access_token"]
         rows = second.get(f"/api/v1/applications/{created['id']}/assets", headers={"Authorization": f"Bearer {token}"}).json()
         assert rows[0]["sha256"] == asset["sha256"]
         assert rows[0]["integrity_valid"] is True

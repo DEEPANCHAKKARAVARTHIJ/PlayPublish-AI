@@ -7,7 +7,7 @@ The Phase 10 dashboard is a single React/TypeScript application (`frontend/src/a
 | Part | Location | Notes |
 | --- | --- | --- |
 | Shell, sign-in, routing | `app/App.tsx`, `app/router.ts` | Hash routes with deep links, e.g. `#/workflows/<run-id>?app=<application-id>`. The selected application is kept in the URL and in local storage. |
-| API client | `app/api.ts` | Bearer token in a header only; 401 signs out; readable validation errors; `useResource` loading/error/polling with stale-response protection. |
+| API client | `app/api.ts` | HttpOnly cookie session (`credentials: 'include'`); the CSRF token is held only in memory and sent on state-changing requests; nothing is stored in web storage. A 401 returns to sign-in with a notice. Validation errors are shown readably. `useResource` tags data with the dependencies it was loaded for, so after an application switch the previous application's data is never rendered, not even for one frame. |
 | Theme | `app/theme.ts`, `app/design.css` | System, light and dark themes on CSS tokens; preference persisted and synchronized between controls; applied before first paint. |
 | Shared components | `app/ui.tsx` | Status and mode badges, cards, loading/empty/error states, boundary notes, metrics, key/value lists. |
 | Embedded workspaces | `ui/*.tsx`, `ui/legacy.css` | Phase 4–8 workspaces are reused inside the new pages; their styles are scoped under `.legacy` and mapped to theme tokens. |
@@ -34,18 +34,18 @@ Accessibility: semantic landmarks, skip link, labelled controls, `aria-current` 
 
 ## Screenshots
 
-Captured from the real backend fixture and the production build by `frontend/e2e/dashboard_e2e.py` (Chromium, desktop 1440 px and mobile 390 px): see [`screenshots/phase10/`](screenshots/phase10/).
+Captured from the real backend fixture and the production build by `frontend/e2e/dashboard_e2e.py` (Chromium, desktop 1440 px and mobile 390 px). Phase 11: [`screenshots/phase11/`](screenshots/phase11/), including application switching, error recovery and sign-out. Phase 10: [`screenshots/phase10/`](screenshots/phase10/).
 
-![Overview](screenshots/phase10/desktop-01-overview.png)
-![Workflow monitor](screenshots/phase10/desktop-10-workflow-complete.png)
-![Approval inbox](screenshots/phase10/desktop-09-approvals.png)
+![Overview](screenshots/phase11/desktop-01-overview.png)
+![Workflow monitor](screenshots/phase11/desktop-10-workflow-complete.png)
+![Approval inbox](screenshots/phase11/desktop-09-approvals.png)
 
 ## Testing
 
 - `npm test` — Vitest unit and component tests (routing, theme, API client, navigation, wizard, approvals, workflow monitor, listings, assets, compliance, publishing state machine, error and cancellation handling, secret protection).
-- `python frontend/e2e/dashboard_e2e.py` — browser journey against the controlled backend in `frontend/e2e/fixture_server.py` (real API, mock Google Play and AI, isolated database; only hosted-policy checks for the reserved `policy.fixture.test` host are answered locally). Requires an operator-approved Playwright Chromium. It refuses to start if its ports are occupied, so a stale build can never be tested by mistake.
+- `python frontend/e2e/dashboard_e2e.py` — 15-stage browser journey (also run by the CI `browser-acceptance` job). It covers sign-in, the release workflow, approvals, application switching, error recovery, CSRF refusal, logout and replay rejection, and the mobile layout. It fails if any request leaves the loopback interface. It runs against the controlled backend in `frontend/e2e/fixture_server.py` (real API, mock Google Play and AI, isolated database; only hosted-policy checks for the reserved `policy.fixture.test` host are answered locally). Requires an operator-approved Playwright Chromium. It refuses to start if its ports are occupied, so a stale build can never be tested by mistake.
 
 ## Known limitations
 
-- The embedded Creative Assets workspace still shows its own approve buttons, which do not refresh when the new gallery approves an asset; a stale click is refused by the server (409) and the page recovers on reload.
+- Activity history loads 100 records at a time; **Load older activity** follows the server cursor.
 - The dependency graph scrolls horizontally for wide workflows.

@@ -249,7 +249,7 @@ def test_api_analysis_persists_actual_static_report_and_never_executes_repositor
     before = marker.exists()
     with TestClient(app) as client:
         token = client.post(
-            "/api/v1/auth/login", json={"username": "dev", "password": "analysis-test-password"}
+            "/api/v1/auth/token", json={"username": "dev", "password": "analysis-test-password"}
         ).json()["access_token"]
         headers = {"Authorization": f"Bearer {token}"}
         app_id = client.post(
@@ -317,7 +317,7 @@ def test_api_analysis_persists_actual_static_report_and_never_executes_repositor
     )
     with TestClient(restarted) as restarted_client:
         token = restarted_client.post(
-            "/api/v1/auth/login",
+            "/api/v1/auth/token",
             json={"username": "dev", "password": "analysis-test-password"},
         ).json()["access_token"]
         history = restarted_client.get(

@@ -11,8 +11,19 @@ import tempfile
 from pathlib import Path
 
 from backend.builds.engine import BuildEngineError, _run_cancellable
+from backend.security.signing_secrets import SecretScope, SigningSecretError, resolve
 
-_ENV_NAME = re.compile(r"^[A-Z][A-Z0-9_]{1,127}$")
+# Only the variables a JDK/SDK tool needs; nothing else from the backend reaches it.
+_TOOL_ENVIRONMENT = (
+    "PATH",
+    "SYSTEMROOT",
+    "WINDIR",
+    "TEMP",
+    "TMP",
+    "JAVA_HOME",
+    "ANDROID_HOME",
+    "ANDROID_SDK_ROOT",
+)
 
 
 def reject_symlink_components(path: Path) -> None:
@@ -81,39 +92,26 @@ def secure_signing_path(path: Path, *, directory: bool = False) -> None:
         raise BuildEngineError("signing", "Windows signing storage ACLs could not be applied.")
 
 
-def signing_environment(store_ref: str, key_ref: str) -> dict[str, str]:
-    if not _ENV_NAME.fullmatch(store_ref) or not _ENV_NAME.fullmatch(key_ref):
-        raise BuildEngineError("signing", "Signing secret references are invalid.")
-    store_password = os.environ.get(store_ref)
-    key_password = os.environ.get(key_ref)
-    if not store_password or not key_password:
-        raise BuildEngineError(
-            "signing", "A referenced signing secret is unavailable on the backend host."
-        )
-    env = {
-        key: os.environ[key]
-        for key in (
-            "PATH",
-            "SYSTEMROOT",
-            "WINDIR",
-            "TEMP",
-            "TMP",
-            "JAVA_HOME",
-            "ANDROID_HOME",
-            "ANDROID_SDK_ROOT",
-        )
-        if key in os.environ
-    }
+def signing_environment(store_ref: str, key_ref: str, scope: SecretScope) -> dict[str, str]:
+    """Minimal subprocess environment holding only the two bound signing secrets."""
+    try:
+        store_password = resolve(store_ref, scope)
+        key_password = resolve(key_ref, scope)
+    except SigningSecretError as exc:
+        raise BuildEngineError("signing", str(exc)) from exc
+    env = {key: os.environ[key] for key in _TOOL_ENVIRONMENT if key in os.environ}
     env[store_ref] = store_password
     env[key_ref] = key_password
     return env
 
 
-def inspect_keystore(path: Path, alias: str, store_ref: str, key_ref: str) -> str:
+def inspect_keystore(
+    path: Path, alias: str, store_ref: str, key_ref: str, scope: SecretScope
+) -> str:
     keytool = shutil.which("keytool")
     if not keytool or not path.is_file() or path.is_symlink():
         raise BuildEngineError("signing", "Keystore or trusted JDK keytool is unavailable.")
-    env = signing_environment(store_ref, key_ref)
+    env = signing_environment(store_ref, key_ref, scope)
     try:
         result = subprocess.run(
             [keytool, "-list", "-v", "-keystore", str(path), "-storepass:env", store_ref],
@@ -195,11 +193,15 @@ def sign_artifact(path: Path, artifact_type: str, profile: dict, should_stop=Non
         ) from exc
     alias = profile["key_alias"]
     store_ref, key_ref = profile["store_password_env"], profile["key_password_env"]
-    if inspect_keystore(keystore, alias, store_ref, key_ref) != profile["certificate_sha256"]:
+    scope = SecretScope(profile["application_id"], profile.get("package_name"))
+    if (
+        inspect_keystore(keystore, alias, store_ref, key_ref, scope)
+        != profile["certificate_sha256"]
+    ):
         raise BuildEngineError(
             "signing", "Keystore certificate changed after profile verification."
         )
-    env = signing_environment(store_ref, key_ref)
+    env = signing_environment(store_ref, key_ref, scope)
     output = path.with_name(path.stem + "-signed" + path.suffix)
     if artifact_type == "aab":
         executable = shutil.which("jarsigner")
@@ -265,11 +267,13 @@ def sign_artifact(path: Path, artifact_type: str, profile: dict, should_stop=Non
     output.replace(path)
 
 
-def generate_keystore(path: Path, alias: str, store_ref: str, key_ref: str) -> str:
+def generate_keystore(
+    path: Path, alias: str, store_ref: str, key_ref: str, scope: SecretScope
+) -> str:
     keytool = shutil.which("keytool")
     if not keytool:
         raise BuildEngineError("signing", "A trusted JDK keytool is required for key generation.")
-    env = signing_environment(store_ref, key_ref)
+    env = signing_environment(store_ref, key_ref, scope)
     try:
         result = subprocess.run(
             [
@@ -307,4 +311,4 @@ def generate_keystore(path: Path, alias: str, store_ref: str, key_ref: str) -> s
         raise BuildEngineError(
             "signing", "Key generation failed; check approved secret references."
         )
-    return inspect_keystore(path, alias, store_ref, key_ref)
+    return inspect_keystore(path, alias, store_ref, key_ref, scope)

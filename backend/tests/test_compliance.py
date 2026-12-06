@@ -30,7 +30,7 @@ def client(tmp_path):
 
 @pytest.fixture
 def headers(client):
-    login = client.post("/api/v1/auth/login", json={"username": "developer", "password": "test-only-password"})
+    login = client.post("/api/v1/auth/token", json={"username": "developer", "password": "test-only-password"})
     return {"Authorization": f"Bearer {login.json()['access_token']}"}
 
 
@@ -108,7 +108,7 @@ def test_compliance_report_and_questionnaires_persist_across_restart(tmp_path):
     config = {"database_url": database, "auth_username": "developer", "auth_password": "test-only-password",
               "auth_secret": "test-only-compliance-secret-long-enough-0001", "start_analysis_worker": False}
     with TestClient(create_app(**config)) as first:
-        login = first.post("/api/v1/auth/login", json={"username": "developer", "password": "test-only-password"}).json()
+        login = first.post("/api/v1/auth/token", json={"username": "developer", "password": "test-only-password"}).json()
         headers = {"Authorization": f"Bearer {login['access_token']}"}
         app = _app(first, headers)
         path = f"/api/v1/applications/{app['id']}/compliance"
@@ -117,7 +117,7 @@ def test_compliance_report_and_questionnaires_persist_across_restart(tmp_path):
             "answers": {"violence": "no", "fear_or_horror": "review"},
         })
     with TestClient(create_app(**config)) as second:
-        login = second.post("/api/v1/auth/login", json={"username": "developer", "password": "test-only-password"}).json()
+        login = second.post("/api/v1/auth/token", json={"username": "developer", "password": "test-only-password"}).json()
         headers = {"Authorization": f"Bearer {login['access_token']}"}
         rows = second.get(f"/api/v1/applications/{app['id']}/compliance", headers=headers).json()
         assert rows[0]["id"] == report["id"]

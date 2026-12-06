@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import threading
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
@@ -15,9 +16,31 @@ from backend.database.models import (
     ReleaseManifest,
 )
 from backend.google_play import GooglePlayError
-from backend.publishing import LIVE_MUTATIONS, _release_package_lock, execute_publishing_operation
+from backend.publishing import (
+    LIVE_MUTATIONS,
+    _release_package_lock,
+    execute_publishing_operation,
+    request_was_sent,
+)
 
 LEASE_SECONDS = 45
+
+
+def _block_edit_after_unknown(db, job: PublishingJob) -> None:
+    """An uncertain mutation invalidates the edit's validation and blocks the package
+    until a developer reconciles it; nothing may build on top of it."""
+    edit_id = (job.operation_payload or {}).get("edit_session_id")
+    edit = db.get(PlayEditSession, edit_id) if edit_id else None
+    if edit is None:
+        edit = db.scalar(select(PlayEditSession).where(PlayEditSession.job_id == job.id))
+    if edit is not None:
+        edit.state = "blocked"
+        if hasattr(edit, "validated_fingerprint"):
+            edit.validated_fingerprint = None
+        _release_package_lock(db, edit.job_id, blocked=True)
+    else:
+        _release_package_lock(db, job.id, blocked=True)
+logger = logging.getLogger(__name__)
 
 
 def _utc(value: datetime | None) -> datetime | None:
@@ -34,19 +57,23 @@ def _heartbeat(
     def run() -> None:
         while not stopped.wait(10):
             now = datetime.now(UTC)
-            with factory() as db:
-                row = db.get(PublishingJob, job_id)
-                if (
-                    not row
-                    or row.worker_id != worker_id
-                    or row.lease_generation != generation
-                    or row.state != "running"
-                ):
-                    return
-                if _utc(row.deadline_at) and _utc(row.deadline_at) <= now:
-                    row.cancel_requested = True
-                row.heartbeat_at, row.lease_expires_at = now, now + timedelta(seconds=LEASE_SECONDS)
-                db.commit()
+            try:
+                with factory() as db:
+                    row = db.get(PublishingJob, job_id)
+                    if (
+                        not row
+                        or row.worker_id != worker_id
+                        or row.lease_generation != generation
+                        or row.state != "running"
+                    ):
+                        return
+                    if _utc(row.deadline_at) and _utc(row.deadline_at) <= now:
+                        row.cancel_requested = True
+                    row.heartbeat_at = now
+                    row.lease_expires_at = now + timedelta(seconds=LEASE_SECONDS)
+                    db.commit()
+            except Exception:
+                logger.warning("Publishing heartbeat failed; retrying", exc_info=True)
 
     threading.Thread(target=run, name=f"publishing-heartbeat-{job_id[:8]}", daemon=True).start()
     return stopped
@@ -76,6 +103,25 @@ def process_queued_job(factory: sessionmaker, worker_id: str | None = None) -> b
         if not row:
             return False
         if row.state == "running" and row.mode == "live" and row.operation in LIVE_MUTATIONS:
+            # Fenced reclaim: only if the lease is still expired at this generation (a
+            # heartbeat that just renewed it wins).
+            fenced = db.execute(
+                update(PublishingJob)
+                .where(
+                    PublishingJob.id == row.id,
+                    PublishingJob.state == "running",
+                    PublishingJob.lease_generation == row.lease_generation,
+                    or_(
+                        PublishingJob.lease_expires_at.is_(None),
+                        PublishingJob.lease_expires_at < now,
+                    ),
+                )
+                .values(lease_expires_at=now)
+                .execution_options(synchronize_session=False)
+            )
+            if fenced.rowcount != 1:
+                db.rollback()
+                return False
             row.state, row.error_code, row.progress = (
                 "unknown",
                 "worker_restart_outcome_unknown",
@@ -152,12 +198,15 @@ def process_queued_job(factory: sessionmaker, worker_id: str | None = None) -> b
                 progress="Publishing operation is running",
                 updated_at=now,
             )
+            # SQLite returns naive datetimes; never evaluate the WHERE clause in Python.
+            .execution_options(synchronize_session=False)
         )
         if changed.rowcount != 1:
             db.rollback()
             return False
         db.commit()
-        claimed = db.get(PublishingJob, job_id)
+        # Reload: the claim UPDATE bypassed the identity map.
+        claimed = db.get(PublishingJob, job_id, populate_existing=True)
         generation = claimed.lease_generation
 
     beat = _heartbeat(factory, job_id, worker_id, generation)
@@ -230,6 +279,8 @@ def process_queued_job(factory: sessionmaker, worker_id: str | None = None) -> b
                         connection.active_edit_job_id = None
                     if not persisted_edit:
                         _release_package_lock(db, job.id)
+                if job.state == "unknown":
+                    _block_edit_after_unknown(db, job)
                 job.worker_id, job.lease_expires_at = None, None
                 for attempt in db.scalars(
                     select(ExternalOperationAttempt).where(
@@ -252,13 +303,21 @@ def process_queued_job(factory: sessionmaker, worker_id: str | None = None) -> b
         with factory() as db:
             job = db.get(PublishingJob, job_id)
             if job and job.worker_id == worker_id and job.lease_generation == generation:
-                unknown = job.mode == "live" and job.operation in LIVE_MUTATIONS
+                # Unknown only if a request may actually have reached Google; failures of
+                # checks that run before sending are definite.
+                unknown = (
+                    job.mode == "live"
+                    and job.operation in LIVE_MUTATIONS
+                    and request_was_sent(job.id)
+                )
                 job.state, job.error_code = (
                     ("unknown", "internal_operation_outcome_unknown")
                     if unknown
                     else ("failed", "internal_operation_error")
                 )
                 job.progress = "Publishing operation failed; sensitive upstream detail was withheld"
+                if unknown:
+                    _block_edit_after_unknown(db, job)
                 if job.operation == "create_edit" and not unknown:
                     connection = db.scalar(
                         select(GooglePlayConnection).where(
@@ -282,7 +341,7 @@ def process_queued_job(factory: sessionmaker, worker_id: str | None = None) -> b
                         ExternalOperationAttempt.job_id == job.id
                     )
                 ):
-                    attempt.state, attempt.error_code = "failed", job.error_code
+                    attempt.state, attempt.error_code = job.state, job.error_code
                 edit_id = (job.operation_payload or {}).get("edit_session_id")
                 if edit_id:
                     db.execute(

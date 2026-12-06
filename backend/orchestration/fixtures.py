@@ -70,7 +70,7 @@ def fixture_commit(files: dict[str, str]) -> str:
     """Content-derived 40-character SHA, stable across runs for identical files."""
     # Identifier only (mirrors a Git object id shape); not used for integrity.
     digest = hashlib.sha1(
-        json.dumps(files, sort_keys=True).encode("utf-8")
+        json.dumps(files, sort_keys=True).encode("utf-8"), usedforsecurity=False
     )
     return digest.hexdigest()
 

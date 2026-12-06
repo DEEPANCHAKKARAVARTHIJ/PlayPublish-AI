@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from fastapi import HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from backend.analyzer.android import ANALYZER_VERSION, analyze_android
@@ -792,6 +792,73 @@ def validate_artifacts(ctx: StepContext) -> StepOutcome:
 # --- Creative Asset Agent ------------------------------------------------------------
 
 
+def _expected_package(ctx: StepContext) -> str | None:
+    if ctx.application.package_name:
+        return ctx.application.package_name
+    analysis = ctx.ref("analyze_android", "analysis_report")
+    report = ctx.db.get(AnalysisReport, analysis.ref_id) if analysis else None
+    return _summary_value(report.summary, "application_id") if report else None
+
+
+def _file_sha256(path: Path) -> str | None:
+    if not path.is_file() or path.is_symlink():
+        return None
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def capture_required(ctx: StepContext) -> bool:
+    return ctx.options.get("gameplay_capture") == "required"
+
+
+def verify_gameplay_capture(ctx: StepContext, *, require_approval: bool) -> str | None:
+    """Required capture evidence: real, unmodified, from the selected APK and release commit."""
+    from backend.api.routes import _asset_path
+    from backend.database.models import CaptureJob
+
+    refs = ctx.refs("capture_gameplay", "gameplay_capture") or []
+    if not refs:
+        return "Required gameplay capture produced no verified screenshot"
+    selected = ctx.db.get(BuildArtifact, ctx.options.get("capture_apk_artifact_id") or "")
+    approved = {
+        ref.ref_id: ref.sha256 for ref in ctx.refs("approve_creative_assets", "approved_asset") or []
+    }
+    for ref in refs:
+        asset = ctx.db.get(AssetVersion, ref.ref_id)
+        if (
+            asset is None
+            or asset.application_id != ctx.application.id
+            or asset.kind != "actual-gameplay-capture"
+            or asset.sha256 != ref.sha256
+        ):
+            return "A gameplay screenshot no longer matches its recorded checksum"
+        try:
+            on_disk = _file_sha256(_asset_path(asset))
+        except HTTPException:
+            on_disk = None
+        if on_disk != asset.sha256:
+            return "A gameplay screenshot file is missing or was modified"
+        job = ctx.db.get(CaptureJob, (asset.provenance or {}).get("capture_id") or "")
+        if job is None or job.application_id != ctx.application.id:
+            return "A gameplay screenshot is not linked to a capture job of this application"
+        if job.source_commit_sha != ctx.run.commit_sha:
+            return "Gameplay screenshots were captured from a different commit"
+        if selected is None or job.artifact_sha256 != selected.sha256:
+            return "Gameplay screenshots were not captured from the selected APK"
+        if require_approval and approved.get(asset.id) != asset.sha256:
+            return "Every required gameplay screenshot must be approved for this release"
+    return None
+
+
+def revalidate_capture(ctx: StepContext) -> str | None:
+    if not capture_required(ctx):
+        return None
+    return verify_gameplay_capture(ctx, require_approval=False)
+
+
 def _capture_missing(ctx: StepContext) -> list[str]:
     """Every capture prerequisite is checked explicitly; nothing is assumed ready."""
     from backend.api.routes import detect_adb_devices
@@ -817,6 +884,10 @@ def _capture_missing(ctx: StepContext) -> list[str]:
         missing.append("The selected APK was not built from the release commit")
     elif not (artifact.validation or {}).get("application_id"):
         missing.append("The selected APK has no independently validated package identity")
+    elif (artifact.validation or {}).get("application_id") != _expected_package(ctx):
+        missing.append(
+            "The selected APK package does not match the analyzed application package"
+        )
     serial = options.get("capture_device_serial")
     if not serial:
         missing.append("Select an online emulator or device (capture_device_serial)")
@@ -862,7 +933,20 @@ def capture_gameplay(ctx: StepContext) -> StepOutcome:
                 if (asset.provenance or {}).get("capture_id") == job.id
             ]
             if not captures:
-                return waiting_input("The capture finished without any verified gameplay screenshot")
+                return StepOutcome(
+                    "failed",
+                    error_code="capture_empty",
+                    error_message="The capture finished without any gameplay screenshot",
+                )
+            selected = ctx.db.get(BuildArtifact, ctx.options.get("capture_apk_artifact_id") or "")
+            if job.source_commit_sha != ctx.run.commit_sha or (
+                selected is None or job.artifact_sha256 != selected.sha256
+            ):
+                return StepOutcome(
+                    "failed",
+                    error_code="capture_binding",
+                    error_message="Capture was not made from the selected APK of the release commit",
+                )
             return StepOutcome(
                 "completed",
                 summary={"capture_job_id": job.id, "gameplay_screenshots": len(captures)},
@@ -1012,7 +1096,7 @@ def revalidate_assets(ctx: StepContext) -> str | None:
 
 
 def generate_listing(ctx: StepContext) -> StepOutcome:
-    from backend.api.routes import generate_store_listing
+    from backend.api.routes import PAID_GENERATION_SCOPE, generate_store_listing
     from backend.api.schemas import ListingGenerate
 
     capability = agent("store_listing").capability(ctx.mode)
@@ -1078,13 +1162,45 @@ def generate_listing(ctx: StepContext) -> StepOutcome:
     for locale in locales:
         # Bound to the exact commit: a retry replays the same paid generation, while a new
         # commit can never replay a listing generated for an older one.
-        key = f"orch-{ctx.run.id[:12]}-{ctx.step.id[:12]}-{ctx.run.commit_sha[:16]}-{locale}"
+        token = None
+        reservation = None
+        if settings.ai_mode != "mock":
+            reservation = _cost_reservation(
+                ctx, locale, agent("store_listing").estimate(ctx.options)["per_operation_usd"],
+                input_fingerprint,
+            )
+            if reservation.state not in {"authorized", "settled"}:
+                return waiting_input("Paid AI generation authorization is no longer valid")
+            token = PAID_GENERATION_SCOPE.set(
+                {
+                    "input_fingerprint": reservation.input_fingerprint,
+                    "commit_sha": reservation.commit_sha,
+                    "model": reservation.model,
+                    "max_cost_usd": reservation.max_cost_usd or 0.0,
+                }
+            )
+        key = generation_key(ctx, locale, reservation)
         try:
             result = generate_store_listing(
                 ctx.application.id, ListingGenerate(locale=locale), ctx.db, ctx.actor, idempotency_key=key
             )
         except HTTPException as exc:
+            if reservation is not None and _generation_failed(ctx, key):
+                # The provider call failed (its cost was already settled conservatively).
+                # Retire this authorization: the next pass requests a new one, with a new
+                # idempotency key, instead of replaying the failure indefinitely.
+                ctx.db.rollback()
+                retired = ctx.db.get(OrchestrationCostReservation, reservation.id)
+                retired.state, retired.settled_at = "failed", utc_now()
+                ctx.db.commit()
+                return waiting_input(
+                    f"The paid {locale} generation failed at the provider; "
+                    "approve a new cost authorization to try again"
+                )
             return from_http_error(exc, f"{locale} listing generation")
+        finally:
+            if token is not None:
+                PAID_GENERATION_SCOPE.reset(token)
         version = ctx.db.get(StoreListingVersion, result["version"]["id"])
         if version.source_commit_sha != ctx.run.commit_sha:
             return StepOutcome(
@@ -1141,17 +1257,68 @@ def _operation_key(locale: str, commit: str, input_fingerprint: str) -> str:
     return f"listing:{locale}:{commit[:12]}:{input_fingerprint[:12]}:{scope[:12]}"
 
 
+# A reservation in one of these states can never authorize another call: a provider failure
+# or a released authorization needs a fresh request that the developer approves again.
+RETIRED_COST_STATES = frozenset({"failed", "released"})
+
+
+def _reservations_for(ctx: StepContext, base: str) -> list[OrchestrationCostReservation]:
+    return list(
+        ctx.db.scalars(
+            select(OrchestrationCostReservation)
+            .where(
+                OrchestrationCostReservation.step_id == ctx.step.id,
+                or_(
+                    OrchestrationCostReservation.operation_key == base,
+                    OrchestrationCostReservation.operation_key.like(base + ":r%"),
+                ),
+            )
+            .order_by(OrchestrationCostReservation.created_at)
+        )
+    )
+
+
+def _current_reservation(
+    ctx: StepContext, locale: str, input_fingerprint: str
+) -> OrchestrationCostReservation | None:
+    base = _operation_key(locale, ctx.run.commit_sha, input_fingerprint)
+    live = [row for row in _reservations_for(ctx, base) if row.state not in RETIRED_COST_STATES]
+    return live[-1] if live else None
+
+
+def _generation_failed(ctx: StepContext, key: str) -> bool:
+    from backend.database.models import AIGenerationJob
+
+    stored = hashlib.sha256(f"{ctx.application.id}:{key}".encode()).hexdigest()
+    # Reload from the database: the route recorded the failure with a bulk UPDATE.
+    job = ctx.db.scalar(
+        select(AIGenerationJob)
+        .where(AIGenerationJob.idempotency_key == stored)
+        .execution_options(populate_existing=True)
+    )
+    return job is not None and job.status == "failed"
+
+
+def generation_key(ctx: StepContext, locale: str, reservation=None) -> str:
+    """Idempotency key of one paid (or mock) generation. Each new authorization after a
+    provider failure gets its own key, so a retry is a new, separately approved call
+    instead of replaying the failed one forever."""
+    key = f"orch-{ctx.run.id[:12]}-{ctx.step.id[:12]}-{ctx.run.commit_sha[:16]}-{locale}"
+    suffix = reservation.operation_key.rpartition(":r")[2] if reservation is not None else ""
+    if reservation is not None and ":r" in reservation.operation_key and suffix.isdigit():
+        key += f"-r{suffix}"
+    return key
+
+
 def _cost_reservation(
     ctx: StepContext, locale: str, estimate: float, input_fingerprint: str
 ) -> OrchestrationCostReservation:
-    operation = _operation_key(locale, ctx.run.commit_sha, input_fingerprint)
-    row = ctx.db.scalar(
-        select(OrchestrationCostReservation).where(
-            OrchestrationCostReservation.step_id == ctx.step.id,
-            OrchestrationCostReservation.operation_key == operation,
-        )
-    )
+    base = _operation_key(locale, ctx.run.commit_sha, input_fingerprint)
+    existing = _reservations_for(ctx, base)
+    live = [item for item in existing if item.state not in RETIRED_COST_STATES]
+    row = live[-1] if live else None
     if row is None:
+        operation = base if not existing else f"{base}:r{len(existing)}"
         row = OrchestrationCostReservation(
             run_id=ctx.run.id,
             step_id=ctx.step.id,
@@ -1191,13 +1358,7 @@ _cost_fingerprint = cost_fingerprint
 def _settle_cost(
     ctx: StepContext, locale: str, input_fingerprint: str, generation_job_id: str | None
 ) -> None:
-    row = ctx.db.scalar(
-        select(OrchestrationCostReservation).where(
-            OrchestrationCostReservation.step_id == ctx.step.id,
-            OrchestrationCostReservation.operation_key
-            == _operation_key(locale, ctx.run.commit_sha, input_fingerprint),
-        )
-    )
+    row = _current_reservation(ctx, locale, input_fingerprint)
     if row is None:
         return
     usage = (
@@ -1432,6 +1593,10 @@ def qa_review(ctx: StepContext) -> StepOutcome:
         reason = revalidate(ctx)
         if reason:
             add("error", f"{name}_stale", reason)
+    if capture_required(ctx):
+        problem = verify_gameplay_capture(ctx, require_approval=True)
+        if problem:
+            add("error", "gameplay_capture", problem)
     compliance_ref = ctx.ref("confirm_compliance", "approved_compliance")
     compliance = ctx.db.get(ComplianceReport, compliance_ref.ref_id) if compliance_ref else None
     if (
@@ -1787,6 +1952,7 @@ HANDLERS: dict[str, Callable[[StepContext], StepOutcome]] = {
 REVALIDATORS: dict[str, Callable[[StepContext], str | None]] = {
     "approve_listing": revalidate_listing,
     "approve_creative_assets": revalidate_assets,
+    "capture_gameplay": revalidate_capture,
     "confirm_compliance": revalidate_compliance,
     "developer_release_approval": revalidate_release_approval,
 }

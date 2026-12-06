@@ -1,5 +1,4 @@
 import hashlib
-import io
 import json
 import os
 import re
@@ -8,6 +7,7 @@ import shutil
 import subprocess
 import tempfile
 import zipfile
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -44,7 +44,7 @@ from backend.api.schemas import (
     WorkflowRead,
     WorkflowStart,
 )
-from backend.builds.artifacts import belongs_to_build, verified_path
+from backend.builds.artifacts import _storage_lock, belongs_to_build, sha256_file, verified_path
 from backend.builds.environment import detect_environment
 from backend.builds.signing import (
     generate_keystore,
@@ -105,7 +105,10 @@ from backend.listings import (
     validate_listing,
 )
 from backend.orchestrator.mock_workflow import decide_approval, start_mock_workflow
+from backend.package_identity import application_package
 from backend.security.secrets import redact_secrets
+from backend.security.signing_secrets import SecretScope
+from backend.security.signing_secrets import diagnostics as signing_diagnostics
 from backend.settings import settings
 
 router = APIRouter()
@@ -307,6 +310,25 @@ def _persist_asset(db: Session, application_id: str, kind: str, data: bytes, pro
     if not target.is_relative_to(base):
         raise HTTPException(status_code=422, detail="Unsafe asset path")
     target.parent.mkdir(parents=True, exist_ok=True)
+    # Quota check and publication happen under the cross-process storage lock, so
+    # concurrent writers cannot both pass the check and exceed the quota together.
+    with _storage_lock(base):
+        _write_asset_locked(base, target, data)
+    if sha256_file(target) != digest:
+        raise HTTPException(status_code=409, detail="Immutable asset collision failed integrity verification")
+    job = AssetGenerationJob(application_id=application_id, status="completed")
+    db.add(job)
+    db.flush()
+    record = AssetVersion(application_id=application_id, job_id=job.id, kind=kind,
+                          relative_path=name, sha256=digest, size_bytes=len(data), provenance=provenance)
+    db.add(record)
+    db.flush()
+    db.commit()
+    db.refresh(record)
+    return _asset_json(record, db)
+
+
+def _write_asset_locked(base: Path, target: Path, data: bytes) -> None:
     if not target.exists():
         used = sum(item.stat().st_size for item in base.rglob("*") if item.is_file() and not item.is_symlink())
         if used + len(data) > settings.max_creative_asset_storage_mb * 1024 * 1024:
@@ -328,18 +350,6 @@ def _persist_asset(db: Session, application_id: str, kind: str, data: bytes, pro
         finally:
             if temporary_path is not None:
                 temporary_path.unlink(missing_ok=True)
-    if hashlib.sha256(target.read_bytes()).hexdigest() != digest:
-        raise HTTPException(status_code=409, detail="Immutable asset collision failed integrity verification")
-    job = AssetGenerationJob(application_id=application_id, status="completed")
-    db.add(job)
-    db.flush()
-    record = AssetVersion(application_id=application_id, job_id=job.id, kind=kind,
-                          relative_path=name, sha256=digest, size_bytes=len(data), provenance=provenance)
-    db.add(record)
-    db.flush()
-    db.commit()
-    db.refresh(record)
-    return _asset_json(record, db)
 
 
 @router.post("/applications/{application_id}/assets/generate", status_code=status.HTTP_201_CREATED)
@@ -463,7 +473,7 @@ def run_screenshot_capture(application_id: str, payload: dict,
     expected_package = artifact.validation.get("application_id")
     if (not isinstance(expected_package, str)
             or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+", expected_package)
-            or (app.package_name and app.package_name != expected_package)):
+            or application_package(db, app) not in (None, expected_package)):
         raise HTTPException(status_code=409, detail="APK package identity is unknown or does not match the application")
     serial = payload.get("device_serial")
     readiness = detect_adb_devices()
@@ -545,7 +555,12 @@ def run_screenshot_capture(application_id: str, payload: dict,
                 adb_run("shell", "monkey", "-p", expected_package, "1", timeout=15)
             elif kind == "wait":
                 import time
-                time.sleep(action["seconds"])
+
+                # Waits stay cancellable and never outlive the capture deadline.
+                finish = time.monotonic() + float(action["seconds"])
+                while time.monotonic() < finish:
+                    check_cancelled()
+                    time.sleep(min(0.5, max(0.0, finish - time.monotonic())))
             elif kind == "tap":
                 size = adb_run("shell", "wm", "size").strip().split(":")[-1].strip()
                 width, height = (int(part) for part in size.split("x", 1))
@@ -586,6 +601,12 @@ def run_screenshot_capture(application_id: str, payload: dict,
                 captured_assets.append(asset)
             if kind not in {"wait", "verify_screen"}:
                 adb_run("shell", "pidof", expected_package, timeout=5)
+        db.refresh(capture)
+        owner = payload.get("_capture_worker_id")
+        if capture.status != "running" or (owner and capture.worker_id != owner):
+            # The lease was lost (for example recovered by another process): never
+            # overwrite the state that process recorded.
+            raise RuntimeError("Capture lease was lost before completion")
         capture.status = "completed"
         db.commit()
     except Exception as exc:
@@ -668,7 +689,9 @@ def export_approved_assets(application_id: str, manifest_id: str = Query(min_len
         raise HTTPException(status_code=409, detail="One or more release-bound assets are missing or no longer approved")
     if len(assets) > 40 or sum(item.size_bytes for item in assets) > 100 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="Approved asset export exceeds bounded ZIP limits")
-    output = io.BytesIO()
+    # Spooled: small exports stay in memory, large ones spill to a temporary file, and the
+    # response streams in bounded chunks instead of copying the whole archive.
+    output = tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024)  # noqa: SIM115 - closed by the stream
     manifest = {"release_manifest_id": release.id, "release_fingerprint": release.fingerprint,
         "package_name": release.package_name, "commit_sha": release.commit_sha, "assets": []}
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
@@ -680,7 +703,16 @@ def export_approved_assets(application_id: str, manifest_id: str = Query(min_len
             archive.writestr(f"{asset.kind}/{asset.sha256}.png", data)
             manifest["assets"].append({"id": asset.id, "kind": asset.kind, "sha256": asset.sha256, "provenance": asset.provenance})
         archive.writestr("manifest.json", json.dumps(manifest, sort_keys=True, indent=2))
-    return StreamingResponse(iter([output.getvalue()]), media_type="application/zip",
+    output.seek(0)
+
+    def chunks():
+        try:
+            while block := output.read(1024 * 1024):
+                yield block
+        finally:
+            output.close()
+
+    return StreamingResponse(chunks(), media_type="application/zip",
         headers={"Content-Disposition": f"attachment; filename=playpublish-{application_id}-{release.id}-assets.zip"})
 
 
@@ -939,7 +971,7 @@ def retry_analysis(
     db: Session = Depends(get_db),
     _: str = Depends(current_user),
 ) -> dict:
-    app = _application(db, application_id)
+    app = _real_application(db, application_id)
     previous = db.scalar(
         select(AnalysisJob).where(AnalysisJob.id == job_id, AnalysisJob.application_id == app.id)
     )
@@ -1012,6 +1044,30 @@ def build_environment(_: str = Depends(current_user)) -> dict:
     return detect_environment()
 
 
+def _secret_scope(app: Application) -> SecretScope:
+    return SecretScope(app.id, app.package_name)
+
+
+def _signing_ready(app: Application, store_ref: str, key_ref: str) -> bool:
+    states = signing_diagnostics(store_ref, key_ref, _secret_scope(app))
+    return states["store_password"] == states["key_password"] == "available"
+
+
+def _require_signing_secrets(app: Application, store_ref: str, key_ref: str, code: int) -> None:
+    """Both references must be administrator-bound to this application and present."""
+    if _signing_ready(app, store_ref, key_ref):
+        return
+    states = signing_diagnostics(store_ref, key_ref, _secret_scope(app)).values()
+    if "not_bound" in states or "invalid_reference" in states:
+        detail = (
+            "Signing secret references must be bound to this application by the administrator "
+            "(SIGNING_SECRET_BINDINGS)"
+        )
+    else:
+        detail = "Referenced signing secrets must be configured on the backend"
+    raise HTTPException(status_code=code, detail=detail)
+
+
 def _signing_profile_json(profile: SigningProfile) -> dict:
     return {
         "id": profile.id,
@@ -1040,10 +1096,7 @@ def create_signing_profile(
     _: str = Depends(current_user),
 ) -> dict:
     app = _application(db, application_id)
-    if not os.getenv(payload.store_password_env) or not os.getenv(payload.key_password_env):
-        raise HTTPException(
-            status_code=422, detail="Referenced signing secrets must be configured on the backend"
-        )
+    _require_signing_secrets(app, payload.store_password_env, payload.key_password_env, 422)
     profile = SigningProfile(
         application_id=app.id,
         name=payload.name,
@@ -1139,7 +1192,11 @@ async def import_signing_keystore(
             os.fsync(stream.fileno())
         try:
             fingerprint = inspect_keystore(
-                temporary, profile.key_alias, profile.store_password_env, profile.key_password_env
+                temporary,
+                profile.key_alias,
+                profile.store_password_env,
+                profile.key_password_env,
+                _secret_scope(_application(db, profile.application_id)),
             )
         except RuntimeError as exc:
             raise HTTPException(
@@ -1238,7 +1295,11 @@ def generate_signing_keystore(
     linked = False
     try:
         fingerprint = generate_keystore(
-            path, profile.key_alias, profile.store_password_env, profile.key_password_env
+            path,
+            profile.key_alias,
+            profile.store_password_env,
+            profile.key_password_env,
+            _secret_scope(_application(db, profile.application_id)),
         )
         secure_signing_path(path)
         expected = profile.expected_upload_certificate_sha256
@@ -1352,6 +1413,34 @@ def list_signing_profiles(
     return [_signing_profile_json(profile) for profile in profiles]
 
 
+@router.get("/applications/{application_id}/signing-profiles/{profile_id}/credential-status")
+def signing_credential_status(
+    application_id: str,
+    profile_id: str,
+    db: Session = Depends(get_db),
+    _: str = Depends(current_user),
+) -> dict:
+    """Availability of the bound signing secrets; never their values or file locations."""
+    app = _application(db, application_id)
+    profile = db.scalar(
+        select(SigningProfile).where(
+            SigningProfile.id == profile_id, SigningProfile.application_id == app.id
+        )
+    )
+    if profile is None:
+        raise HTTPException(status_code=404, detail="Signing profile not found")
+    states = signing_diagnostics(
+        profile.store_password_env, profile.key_password_env, _secret_scope(app)
+    )
+    return {
+        **states,
+        "keystore_present": bool(profile.keystore_path)
+        and Path(profile.keystore_path).is_file()
+        and not Path(profile.keystore_path).is_symlink(),
+        "ready": states["store_password"] == states["key_password"] == "available",
+    }
+
+
 @router.post("/applications/{application_id}/builds", status_code=status.HTTP_202_ACCEPTED)
 def start_build(
     application_id: str,
@@ -1393,8 +1482,9 @@ def start_build(
             or not signing_profile.certificate_sha256
             or Path(signing_profile.keystore_path).is_symlink()
             or not Path(signing_profile.keystore_path).is_file()
-            or not os.getenv(signing_profile.store_password_env)
-            or not os.getenv(signing_profile.key_password_env)
+            or not _signing_ready(
+                app, signing_profile.store_password_env, signing_profile.key_password_env
+            )
         ):
             raise HTTPException(
                 status_code=409,
@@ -1469,6 +1559,15 @@ def start_build(
         )
     )
     if active:
+        # Reuse only an identical request: a build with another signer must never be adopted.
+        if bool(active.sign_release) != bool(payload.sign_release) or (
+            active.signing_profile_id != payload.signing_profile_id
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="A build of this commit with a different signing configuration is already "
+                "active; wait for it or cancel it",
+            )
         return _build_json(active, db)
     attempts = (
         db.scalar(
@@ -1606,6 +1705,7 @@ def retry_build(
     db: Session = Depends(get_db),
     _: str = Depends(current_user),
 ) -> dict:
+    _real_application(db, application_id)
     previous = db.scalar(
         select(BuildJob).where(BuildJob.application_id == application_id, BuildJob.id == job_id)
     )
@@ -1989,6 +2089,34 @@ def _generation_job_json(job: AIGenerationJob) -> dict:
             "created_at": job.created_at.isoformat()}
 
 
+# Set by the orchestrator for one paid generation: the exact authorized scope. The route
+# re-verifies it against the facts it is about to send, immediately before reserving budget
+# and calling the provider, so an edit after approval can never reach a paid call.
+PAID_GENERATION_SCOPE: ContextVar[dict | None] = ContextVar("paid_generation_scope", default=None)
+
+
+def listing_input_fingerprint(facts: dict, commit_sha: str | None) -> str:
+    return hashlib.sha256(
+        json.dumps({"facts": facts, "commit": commit_sha}, sort_keys=True).encode()
+    ).hexdigest()
+
+
+def _verify_paid_scope(facts: dict, commit_sha: str | None, model: str) -> None:
+    scope = PAID_GENERATION_SCOPE.get()
+    if scope is None:
+        return
+    if (
+        listing_input_fingerprint(facts, commit_sha) != scope["input_fingerprint"]
+        or commit_sha != scope["commit_sha"]
+        or model != scope["model"]
+        or float(settings.ai_max_generation_cost_usd) > float(scope["max_cost_usd"]) + 1e-9
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="Paid generation inputs, model or cost ceiling changed after authorization",
+        )
+
+
 def _generation_replay(db: Session, key: str, fingerprint: str) -> dict | None:
     try:
         existing_job = idempotent_job(db, key, fingerprint)
@@ -2147,6 +2275,7 @@ def generate_store_listing(
         return replay
     reservation = 0.0
     if mode == "openai":
+        _verify_paid_scope(facts, profile.source_commit_sha, model)
         if settings.openai_api_key is None:
             raise HTTPException(status_code=503, detail="OpenAI mode is selected but OPENAI_API_KEY is not configured")
         serialized_size = len(json.dumps({"locale": payload.locale, "confirmed_game_facts": facts}, ensure_ascii=False))

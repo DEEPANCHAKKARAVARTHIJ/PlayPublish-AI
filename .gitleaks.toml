@@ -1,0 +1,27 @@
+# Secret scanning configuration (CI "security" job, full git history).
+# Default gitleaks rules apply everywhere. The allowlist covers only test fixtures and
+# documentation, which contain deliberately fake, clearly labelled test-only values
+# (for example "test-only-secret-that-is-long-enough-0001"). Real credentials must never be
+# committed anywhere, including these paths.
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Fake test-only values in tests, fixtures, e2e harness and docs"
+paths = [
+  '''^backend/tests/''',
+  '''^frontend/src/test/''',
+  '''^frontend/src/.*\.test\.tsx$''',
+  '''^frontend/e2e/''',
+  '''^docs/''',
+  '''^requirements/.*\.lock$''',
+  '''^frontend/package-lock\.json$''',
+  '''^\.env\.example$''',
+]
+regexes = [
+  '''test-only-[a-z-]+''',
+  '''ci-test-[a-z0-9-]+''',
+  # Fake benchmark value committed in 70aaa6c; the script now generates random values.
+  '''perf-secret-that-is-long-enough-000001''',
+]

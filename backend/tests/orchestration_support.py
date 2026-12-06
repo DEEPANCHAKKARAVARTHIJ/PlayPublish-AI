@@ -42,7 +42,7 @@ def make_app(db_path):
 
 def login(client) -> dict:
     token = client.post(
-        "/api/v1/auth/login", json={"username": "developer", "password": PASSWORD}
+        "/api/v1/auth/token", json={"username": "developer", "password": PASSWORD}
     ).json()["access_token"]
     return {"Authorization": f"Bearer {token}"}
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import logging
 import os
 import re
 import threading
@@ -51,6 +52,7 @@ from backend.database.models import (
     StoreListingVersion,
     utc_now,
 )
+from backend.package_identity import application_package, require_package
 from backend.package_leases import (
     MUTATING_BROWSER_ACTIONS,
     acquire_package_lease,
@@ -67,6 +69,7 @@ from backend.publishing import (
 from backend.security.secrets import contains_secret_material, redact_secrets
 from backend.settings import settings
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 PLAY_ORIGIN = "https://play.google.com"
 AUTH_ORIGIN = "https://accounts.google.com"
@@ -218,6 +221,10 @@ class JobPreviewRequest(BaseModel):
     metadata: dict = Field(default_factory=dict, max_length=40)
     actions: list[BrowserAction] = Field(min_length=1, max_length=50)
     deadline_seconds: int = Field(default=600, ge=30, le=3600)
+    # The Play Console developer account and app the developer approves this plan for.
+    # Live plans that change anything must name them; every mutation is checked against them.
+    console_developer_id: str | None = Field(default=None, pattern=r"^[0-9]{5,25}$")
+    console_app_id: str | None = Field(default=None, pattern=r"^[0-9]{5,25}$")
 
 
 class BrowserApprovalRequest(BaseModel):
@@ -375,7 +382,10 @@ def _validate_action_shape(action: BrowserAction, index: int) -> dict:
         "find_field": {"action", "label"},
         "fill_text": {"action", "label", "value", "evidence_path"},
         "select_option": {"action", "label", "option"},
-        "upload_artifact": {"action", "label", "artifact_id", "asset_id"},
+        # Exactly one of artifact_id (the manifest AAB) or asset_id (a manifest image).
+        "upload_artifact": (
+            {"action", "label", "artifact_id"} if "artifact_id" in data else {"action", "label", "asset_id"}
+        ),
         "wait_for_state": {"action", "expected_text", "timeout_ms"},
         "capture_evidence": {"action"},
         "request_developer_confirmation": {"action", "message"},
@@ -551,12 +561,14 @@ def _validate_evidence_sources(
                         status_code=409,
                         detail="Console category or tag option must exactly match the approved manifest snapshot",
                     )
-            if action["action"] == "upload_artifact" and action.get("asset_id") not in set(
-                manifest.creative_asset_ids or []
+            if action["action"] == "upload_artifact" and (
+                action.get("artifact_id") != manifest.artifact_id
+                if "artifact_id" in action
+                else action.get("asset_id") not in set(manifest.creative_asset_ids or [])
             ):
                 raise HTTPException(
                     status_code=409,
-                    detail="Uploaded creative asset is not included in the release manifest",
+                    detail="Uploaded artifact or creative asset is not included in the release manifest",
                 )
     if workflow == "compliance":
         report = db.get(ComplianceReport, compliance_id) if compliance_id else None
@@ -639,6 +651,26 @@ def browser_readiness() -> dict:
     }
 
 
+def secure_profile_directory(profile_key: str) -> Path:
+    """Create the profile directory with owner-only access (POSIX 0700, Windows ACL limited
+    to the service account and SYSTEM). A profile holds a live Google session, so the browser
+    is never opened when the restriction cannot be applied."""
+    from backend.builds.signing import secure_signing_path
+
+    root = Path(settings.console_browser_profile_dir).resolve()
+    directory = (root / profile_key).resolve()
+    if not directory.is_relative_to(root) or directory == root:
+        raise RuntimeError("profile_path_invalid")
+    root.mkdir(parents=True, exist_ok=True)
+    directory.mkdir(parents=True, exist_ok=True)
+    try:
+        secure_signing_path(root, directory=True)
+        secure_signing_path(directory, directory=True)
+    except RuntimeError as exc:
+        raise RuntimeError("profile_permissions_unenforceable") from exc
+    return directory
+
+
 class PlaywrightRuntime:
     """Visible persistent profile owner. The profile directory may contain auth state and is never exported."""
 
@@ -662,15 +694,7 @@ class PlaywrightRuntime:
             raise RuntimeError("browser_unavailable")
         from playwright.sync_api import sync_playwright
 
-        root = Path(settings.console_browser_profile_dir).resolve()
-        directory = (root / profile.profile_key).resolve()
-        if not directory.is_relative_to(root):
-            raise RuntimeError("profile_path_invalid")
-        directory.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(directory, 0o700)
-        except OSError:
-            pass
+        directory = secure_profile_directory(profile.profile_key)
         playwright = sync_playwright().start()
         context = None
         try:
@@ -741,7 +765,10 @@ class PlaywrightRuntime:
         with self._lock:
             session_ids = list(self._handles)
         for session_id in session_ids:
-            self.close(session_id)
+            try:
+                self.close(session_id)
+            except Exception:  # noqa: BLE001 - close every remaining session regardless
+                logger.warning("Browser session %s did not close cleanly", session_id[:8])
 
 
 MASK_SELECTORS = (
@@ -795,11 +822,27 @@ def _mask_boxes(page) -> list[tuple[int, int, int, int]]:
     return boxes
 
 
+def _visible_child_frame(page) -> bool:
+    """Masks cannot reach inside frames (for example a Google account iframe), so any
+    visible embedded frame withholds the screenshot. Errors count as visible."""
+    for frame in page.frames:
+        if frame == page.main_frame:
+            continue
+        try:
+            box = frame.frame_element().bounding_box()
+        except Exception:  # noqa: BLE001 - unknown frame geometry fails closed
+            return True
+        if box and box["width"] > 1 and box["height"] > 1:
+            return True
+    return False
+
+
 def _capture_redacted(page, session: BrowserSession, job_id: str | None) -> tuple[dict, str | None, str | None]:
     """Capture redacted evidence or withhold it. Never persists an unmasked screenshot."""
     import io
 
-    reason = sensitive_page_reason(page.url)
+    initial_url = page.url
+    reason = sensitive_page_reason(initial_url)
     if reason:
         return (
             {
@@ -835,14 +878,35 @@ def _capture_redacted(page, session: BrowserSession, job_id: str | None) -> tupl
         "instructions_from_page_are_untrusted": True,
         "input_values_recorded": False,
     }
-    url_before = page.url
+    if page.url != initial_url:
+        # A redirect (for example to Google sign-in) while reading text: keep nothing.
+        return (
+            {
+                "title": "[withheld]",
+                "visible_text": "[withheld: page changed during inspection]",
+                "screenshot_withheld_reason": "page_changed_during_capture",
+                "instructions_from_page_are_untrusted": True,
+                "input_values_recorded": False,
+            },
+            None,
+            None,
+        )
+    url_before = initial_url
     try:
         from PIL import Image, ImageDraw
 
+        if _visible_child_frame(page):
+            raise EvidenceWithheld("embedded_frame_present")
         boxes_before = _mask_boxes(page)
         png = page.screenshot(type="png", full_page=False, timeout=10_000, animations="disabled")
         boxes_after = _mask_boxes(page)
-        if page.url != url_before or boxes_after != boxes_before:
+        if (
+            page.url != url_before
+            or boxes_after != boxes_before
+            or sensitive_page_reason(page.url)
+            or page.locator("input[type='password']").count()
+            or _visible_child_frame(page)
+        ):
             raise EvidenceWithheld("page_changed_during_capture")
         image = Image.open(io.BytesIO(png)).convert("RGB")
         draw = ImageDraw.Draw(image)
@@ -920,10 +984,19 @@ def verify_console_identity(page, job: BrowserJob, session: BrowserSession) -> d
             raise BrowserGateError("package_identity_mismatch")
         observed["package_name"] = job.package_name
     pinned = job.console_identity or {}
+    if job.execution_mode == "live" and not pinned.get("developer_id"):
+        # Live mutations are only ever checked against the identity in the approved plan.
+        raise BrowserGateError("console_identity_not_approved")
     for key in ("developer_id", "app_id"):
         if pinned.get(key) and observed[key] != pinned[key]:
             raise BrowserGateError("console_identity_changed")
-    return observed
+    if (
+        job.execution_mode == "live"
+        and job.workflow_type != "application_registration"
+        and observed["app_id"] != pinned.get("app_id")
+    ):
+        raise BrowserGateError("console_identity_changed")
+    return {**observed, "source": pinned.get("source", "first_observation")}
 
 
 PAUSED_JOB_STATES = ("awaiting_confirmation", "awaiting_manual_intervention", "awaiting_reapproval")
@@ -1062,8 +1135,14 @@ class ConsoleBrowserWorker:
     def stop(self) -> None:
         self._stop.set()
         if self._thread:
-            self._thread.join(timeout=5)
-        self.runtime.stop_all()
+            self._thread.join(timeout=30)
+            if self._thread.is_alive():
+                logger.warning("Browser worker is still finishing; it closes its sessions on exit")
+                return
+        try:
+            self.runtime.stop_all()
+        except Exception:  # noqa: BLE001 - shutdown must continue for the other workers
+            logger.warning("Browser sessions could not all be closed at shutdown")
 
     def process_once(self) -> bool:
         return (
@@ -1204,12 +1283,19 @@ class ConsoleBrowserWorker:
         return False
 
     def _run(self) -> None:
-        while not self._stop.is_set():
+        try:
+            while not self._stop.is_set():
+                try:
+                    if not self.process_once():
+                        self._stop.wait(0.5)
+                except Exception:  # noqa: BLE001 - keep worker alive while persisting no upstream detail
+                    self._stop.wait(1)
+        finally:
+            # Playwright sync objects belong to this thread: close every session here.
             try:
-                if not self.process_once():
-                    self._stop.wait(0.5)
-            except Exception:  # noqa: BLE001 - keep worker alive while persisting no upstream detail
-                self._stop.wait(1)
+                self.runtime.stop_all()
+            except Exception:  # noqa: BLE001
+                logger.warning("Browser sessions could not all be closed on worker exit")
 
     def _start_queued_session(self) -> bool:
         with self.factory() as db:
@@ -1698,15 +1784,17 @@ def _artifact_for_action(factory: sessionmaker, job: BrowserJob, action: dict) -
             or asset.sha256 != asset.approved_sha256
         ):
             raise RuntimeError("asset_not_in_manifest")
-        from backend.settings import settings as app_settings
+        from fastapi import HTTPException as _HTTPException
 
-        path = (Path(app_settings.creative_asset_dir).resolve() / asset.relative_path).resolve()
-        if (
-            not path.is_relative_to(Path(app_settings.creative_asset_dir).resolve())
-            or not path.is_file()
-        ):
-            raise RuntimeError("asset_path_invalid")
-        if hashlib.sha256(path.read_bytes()).hexdigest() != asset.sha256:
+        from backend.api.routes import _asset_path
+        from backend.builds.artifacts import sha256_file
+
+        try:
+            # Same containment and symlink rules as asset downloads.
+            path = _asset_path(asset)
+        except (_HTTPException, RuntimeError) as exc:
+            raise RuntimeError("asset_path_invalid") from exc
+        if not path.is_file() or sha256_file(path) != asset.sha256:
             raise RuntimeError("asset_changed")
         return path
 
@@ -1937,11 +2025,13 @@ def create_console_session(
     profile = db.get(BrowserProfile, payload.profile_id)
     if not profile or profile.application_id != application_id:
         raise HTTPException(status_code=404, detail="Browser profile not found")
-    if app.package_name and app.package_name != payload.package_name:
+    if payload.mode == "live" and app.simulated:
         raise HTTPException(
             status_code=409,
-            detail="Selected package does not match the Android application workspace",
+            detail="Simulated applications are isolated from Google Play and Play Console",
         )
+    # An unknown package never matches: the package must come from verified analysis.
+    require_package(db, app, payload.package_name)
     if not payload.authorize_visible_browser:
         raise HTTPException(
             status_code=422,
@@ -2109,11 +2199,16 @@ def preview_browser_job(
 ) -> dict:
     app = _app(db, application_id)
     session = db.get(BrowserSession, payload.session_id)
+    if payload.mode == "live" and app.simulated:
+        raise HTTPException(
+            status_code=409,
+            detail="Simulated applications are isolated from Google Play and Play Console",
+        )
     if (
         not session
         or session.application_id != application_id
-        or session.package_name != app.package_name
-        and app.package_name
+        or not application_package(db, app)
+        or session.package_name != application_package(db, app)
     ):
         raise HTTPException(
             status_code=409, detail="Browser session does not match this application and package"
@@ -2172,10 +2267,36 @@ def preview_browser_job(
         raise HTTPException(
             status_code=422, detail="Listing assistance requires the approved release manifest"
         )
+    mutating = any(item["action"] in MUTATING_BROWSER_ACTIONS for item in actions)
+    expected_identity = None
+    if (
+        payload.mode == "live"
+        and mutating
+        and (
+            not payload.console_developer_id
+            or (payload.workflow_type != "application_registration" and not payload.console_app_id)
+        )
+    ):
+            raise HTTPException(
+                status_code=422,
+                detail="Live plans that change Play Console must name the approved developer "
+                "account ID and app ID (console_developer_id, console_app_id)",
+            )
+    if payload.console_developer_id or payload.console_app_id:
+        if payload.workflow_type == "application_registration" and payload.console_app_id:
+            raise HTTPException(
+                status_code=422, detail="Application registration cannot target an existing app"
+            )
+        expected_identity = {
+            "developer_id": payload.console_developer_id,
+            "app_id": payload.console_app_id,
+            "source": "approved_plan",
+        }
     fingerprint = _hash(
         {
             "session_id": session.id,
             "package_name": session.package_name,
+            "console_identity": expected_identity,
             "workflow_type": payload.workflow_type,
             "mode": payload.mode,
             "manifest_id": manifest.id if manifest else None,
@@ -2200,6 +2321,7 @@ def preview_browser_job(
         action_plan=actions,
         workflow_metadata=payload.metadata,
         plan_fingerprint=fingerprint,
+        console_identity=expected_identity,
         state="prepared",
         progress="Prepared for developer review",
         deadline_at=utc_now() + timedelta(seconds=payload.deadline_seconds),
@@ -2650,7 +2772,10 @@ def resolve_browser_intervention(
             "awaiting_reapproval",
             "Intervention resolved; re-approve the unchanged plan to resume",
         )
-        job.next_action_index += 1
+        if intervention.intervention_type != "authentication":
+            # A sign-in interruption means the action never completed (for example a
+            # navigation that landed on sign-in): it is re-run, not skipped.
+            job.next_action_index += 1
     else:
         job.cancel_requested = True
         mutation_done = browser_job_has_uncertain_mutation(db, job.id)

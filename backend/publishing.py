@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -16,7 +17,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend.api.auth import current_user
-from backend.builds.artifacts import belongs_to_build, verified_path
+from backend.builds.artifacts import belongs_to_build, sha256_file, verified_path
 from backend.compliance import _current_report_fingerprint
 from backend.creative_assets import verify_asset
 from backend.database.db import get_db
@@ -53,6 +54,7 @@ from backend.database.models import (
     TrackSnapshot,
 )
 from backend.google_play import GooglePlayApiClient, GooglePlayError, make_publisher
+from backend.package_identity import application_package
 from backend.package_leases import acquire_package_lease, current_lease
 from backend.security.secrets import contains_secret_material, redact_secrets
 from backend.settings import settings
@@ -122,6 +124,9 @@ class ManifestRequest(BaseModel):
     listing_version_id: str = Field(min_length=1, max_length=36)
     # Additional approved localized listing versions (one per locale) for the same commit.
     additional_listing_version_ids: list[str] = Field(default_factory=list, max_length=20)
+    # Approved locales for this commit that the developer deliberately leaves out. Any other
+    # approved locale must be included, so none is dropped silently.
+    excluded_listing_locales: list[str] = Field(default_factory=list, max_length=30)
     compliance_report_id: str = Field(min_length=1, max_length=36)
     creative_asset_ids: list[str] = Field(default_factory=list, max_length=30)
     track: str = Field(min_length=1, max_length=120)
@@ -376,7 +381,8 @@ def _require_approval(
     edit_session_id: str | None = None,
     preview: dict | None = None,
     developer_authorized: bool = True,
-) -> None:
+    job_id: str | None = None,
+) -> PublishingApproval:
     expected = _approval_fingerprint(
         manifest,
         action,
@@ -404,11 +410,14 @@ def _require_approval(
         or row.preview_fingerprint != _canonical(preview or {})
         or not row.developer_authorized
         or (_utc(row.expires_at) is not None and _utc(row.expires_at) <= datetime.now(UTC))
+        # At execution the approval must be the one this job consumed when it was enqueued.
+        or (job_id is not None and row.consumed_by_job_id != job_id)
     ):
         raise HTTPException(
             status_code=409,
             detail=f"Fresh operation-specific approval for {action} is required for this mode, credential, package, payload, edit and destination",
         )
+    return row
 
 
 def _approval_preview(
@@ -455,11 +464,16 @@ def _approval_preview(
         preview["after"] = row.after_snapshot
         preview["locale"] = row.locale
     elif action == "track_update":
+        # The newest snapshot, exactly as the executor selects it. Its id is part of the
+        # approved preview, so a newer observation after approval invalidates the approval.
         snapshot = db.scalar(
-            select(TrackSnapshot).where(
+            select(TrackSnapshot)
+            .where(
                 TrackSnapshot.edit_session_id == edit_session_id,
                 TrackSnapshot.track_id == operation_payload.get("track"),
             )
+            .order_by(TrackSnapshot.observed_at.desc(), TrackSnapshot.id.desc())
+            .limit(1)
         )
         if not snapshot:
             raise HTTPException(
@@ -480,6 +494,7 @@ def _approval_preview(
         if manifest.manifest.get("rollout_fraction") is not None:
             new_release["userFraction"] = manifest.manifest["rollout_fraction"]
         preview["before"] = before
+        preview["snapshot_id"] = snapshot.id
         preview["after"] = {
             "track": manifest.track,
             "releases": old_releases + [new_release],
@@ -576,6 +591,7 @@ def _fresh_manifest(db: Session, manifest: ReleaseManifest, mode: str) -> dict:
         analysis_report_id=manifest.analysis_report_id,
         listing_version_id=manifest.listing_version_id,
         additional_listing_version_ids=_additional_listing_ids(manifest),
+        excluded_listing_locales=list((manifest.manifest or {}).get("excluded_listing_locales", [])),
         compliance_report_id=manifest.compliance_report_id,
         creative_asset_ids=list(manifest.creative_asset_ids or []),
         track=manifest.track,
@@ -727,8 +743,58 @@ def _completed_edit_operations(db: Session, edit: PlayEditSession) -> set[str]:
     return completed
 
 
+def _asset_file_valid(asset: AssetVersion) -> bool:
+    """Containment, symlink and streamed checksum checks shared with asset downloads."""
+    from backend.api.routes import _asset_path
+
+    try:
+        path = _asset_path(asset)
+    except (HTTPException, RuntimeError):
+        return False
+    return path.is_file() and sha256_file(path) == asset.sha256
+
+
+def _require_upload_order(
+    db: Session, edit: PlayEditSession, manifest: ReleaseManifest, operation_payload: dict
+) -> None:
+    """Images of one kind are uploaded in the manifest's approved order: every earlier
+    asset of the same kind must already be uploaded to this edit."""
+    asset_id = operation_payload.get("asset_id")
+    order = list(manifest.creative_asset_ids or [])
+    if asset_id not in order:
+        raise HTTPException(status_code=409, detail="The image is not part of this release manifest")
+    asset = db.get(AssetVersion, asset_id)
+    uploaded = {
+        row.asset_version_id
+        for row in db.scalars(
+            select(ImageUploadRecord).where(
+                ImageUploadRecord.edit_session_id == edit.id,
+                ImageUploadRecord.state.in_(
+                    {"uploaded"} if edit.mode == "live" else {"uploaded", "simulated"}
+                ),
+            )
+        )
+    }
+    earlier = order[: order.index(asset_id)]
+    kinds = {
+        row.id: row.kind
+        for row in db.scalars(select(AssetVersion).where(AssetVersion.id.in_(earlier)))
+    } if earlier else {}
+    pending = [item for item in earlier if kinds.get(item) == asset.kind and item not in uploaded]
+    if pending:
+        raise HTTPException(
+            status_code=409,
+            detail="Upload images in the approved manifest order; earlier "
+            f"{asset.kind} assets are not uploaded yet",
+        )
+
+
 def _require_state_predecessors(
-    db: Session, operation: str, edit: PlayEditSession, manifest: ReleaseManifest
+    db: Session,
+    operation: str,
+    edit: PlayEditSession,
+    manifest: ReleaseManifest,
+    operation_payload: dict | None = None,
 ) -> None:
     completed = _completed_edit_operations(db, edit)
     required = set(manifest.required_operations or [])
@@ -736,6 +802,8 @@ def _require_state_predecessors(
         raise HTTPException(
             status_code=409, detail="This edit is not open for the requested operation"
         )
+    if operation == "upload_image" and operation_payload is not None:
+        _require_upload_order(db, edit, manifest, operation_payload)
     if operation in {"sync_listing", "upload_image", "update_track"}:
         if "upload_aab" not in completed:
             raise HTTPException(
@@ -911,6 +979,26 @@ def _approved_localized_listings(
             )
         locales.add(version.locale)
         selected.append(version)
+    approved_locales = set(
+        db.scalars(
+            select(StoreListingVersion.locale).where(
+                StoreListingVersion.application_id == app.id,
+                StoreListingVersion.source_commit_sha == primary.source_commit_sha,
+                StoreListingVersion.analysis_report_id == primary.analysis_report_id,
+                StoreListingVersion.approved_at.is_not(None),
+            )
+        )
+    )
+    missing = sorted(approved_locales - locales - set(payload.excluded_listing_locales))
+    if missing:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Approved listings for this commit are not in the manifest: "
+                + ", ".join(missing)
+                + ". Include them or list them in excluded_listing_locales."
+            ),
+        )
     return selected
 
 
@@ -1180,23 +1268,20 @@ def _manifest_ready(
             raise HTTPException(
                 status_code=409, detail="Unverified gameplay captures cannot enter a live release"
             )
-        configured = Path(settings.creative_asset_dir).resolve()
-        path = (configured / asset.relative_path).resolve()
-        if (
-            not path.is_relative_to(configured)
-            or not path.is_file()
-            or hashlib.sha256(path.read_bytes()).hexdigest() != asset.sha256
-        ):
+        if not _asset_file_valid(asset):
             raise HTTPException(
                 status_code=409,
                 detail="Creative asset is missing or failed SHA-256 integrity verification",
             )
         selected_assets.append(asset)
     artifact_root = Path(settings.build_artifact_dir).expanduser()
-    if (
-        not build
-        or not verified_path(artifact_root, artifact.relative_path, artifact.sha256).is_file()
-    ):
+    try:
+        artifact_ok = bool(build) and verified_path(
+            artifact_root, artifact.relative_path, artifact.sha256
+        ).is_file()
+    except RuntimeError:  # missing, modified, symlinked or escaping artifact files
+        artifact_ok = False
+    if not artifact_ok:
         raise HTTPException(
             status_code=409, detail="AAB could not be verified in immutable artifact storage"
         )
@@ -1259,6 +1344,7 @@ def _manifest_ready(
             {"id": item.id, "locale": item.locale, "content_sha256": item.content_sha256}
             for item in sorted(listing_versions, key=lambda row: row.locale)
         ],
+        "excluded_listing_locales": sorted(set(payload.excluded_listing_locales)),
         "approved_creative_assets": [
             {"id": item.id, "sha256": item.sha256, "kind": item.kind} for item in selected_assets
         ],
@@ -1304,6 +1390,23 @@ def _connection_json(row: GooglePlayConnection) -> dict:
     }
 
 
+_REQUESTS_SENT: set[str] = set()
+_REQUESTS_SENT_LOCK = threading.Lock()
+
+
+def mark_request_sent(job_id: str) -> None:
+    with _REQUESTS_SENT_LOCK:
+        _REQUESTS_SENT.add(job_id)
+
+
+def request_was_sent(job_id: str) -> bool:
+    """Whether any Google request for this job passed the final guard (consumes the mark)."""
+    with _REQUESTS_SENT_LOCK:
+        sent = job_id in _REQUESTS_SENT
+        _REQUESTS_SENT.discard(job_id)
+    return sent
+
+
 def _publisher_with_live_guard(
     db: Session,
     connection: GooglePlayConnection,
@@ -1311,6 +1414,15 @@ def _publisher_with_live_guard(
     job: PublishingJob | None = None,
 ):
     def guard(client: GooglePlayApiClient) -> None:
+        try:
+            _guard_checks(client)
+        except HTTPException as exc:
+            # A failed pre-request check means nothing was sent: a definite failure.
+            raise GooglePlayError("pre_request_check_failed", str(exc.detail)) from exc
+        if job is not None:
+            mark_request_sent(job.id)
+
+    def _guard_checks(client: GooglePlayApiClient) -> None:
         db.expire(connection)
         db.refresh(connection)
         approved_until = _utc(connection.connection_approval_expires_at)
@@ -1390,6 +1502,7 @@ def _publisher_with_live_guard(
                 operation_payload=operation_payload,
                 edit_session_id=edit_session_id,
                 preview=preview,
+                job_id=current_job.id,
             )
 
     publisher = make_publisher(
@@ -1430,15 +1543,20 @@ def configure_connection(
     user: str = Depends(current_user),
 ) -> dict:
     app = _application(db, application_id)
-    expected_package = app.package_name
-    if not expected_package:
+    if app.simulated and payload.mode != "mock":
+        raise HTTPException(
+            status_code=409,
+            detail="Simulated applications are isolated from Google Play and Play Console",
+        )
+    expected_package = application_package(db, app)
+    if expected_package is None and app.simulated:
         latest = db.scalar(
             select(AnalysisReport)
             .where(AnalysisReport.application_id == application_id)
             .order_by(AnalysisReport.created_at.desc())
         )
         expected_package = _listed_field(latest.summary, "application_id") if latest else None
-    if expected_package != payload.package_name:
+    if not expected_package or expected_package != payload.package_name:
         raise HTTPException(
             status_code=409, detail="Package name must match current Android analysis evidence"
         )
@@ -1536,6 +1654,11 @@ def approve_connection(
     user: str = Depends(current_user),
 ) -> dict:
     row = _connection(db, application_id)
+    if row.mode != "mock" and _application(db, application_id).simulated:
+        raise HTTPException(
+            status_code=409,
+            detail="Simulated applications are isolated from Google Play and Play Console",
+        )
     if payload.package_name != row.package_name or payload.authorize_connection_test is not True:
         raise HTTPException(
             status_code=422,
@@ -1579,6 +1702,11 @@ def test_connection(
     application_id: str, db: Session = Depends(get_db), _: str = Depends(current_user)
 ) -> dict:
     row = _connection(db, application_id)
+    if row.mode != "mock" and _application(db, application_id).simulated:
+        raise HTTPException(
+            status_code=409,
+            detail="Simulated applications are isolated from Google Play and Play Console",
+        )
     if row.active_edit_job_id:
         raise HTTPException(
             status_code=409,
@@ -2119,6 +2247,7 @@ def approve_manifest_action(
         )
         approval.developer_authorized, approval.expires_at = True, now + timedelta(minutes=10)
         approval.approved_by, approval.approved_at = user, now
+        approval.consumed_by_job_id = None
     else:
         approval = PublishingApproval(
             application_id=application_id,
@@ -2330,6 +2459,19 @@ def enqueue_operation(
                 status_code=409,
                 detail="Edit mode or authorized credential does not match the immutable release manifest",
             )
+        creator = db.get(PublishingJob, edit.job_id)
+        if creator is None or creator.manifest_id != manifest.id:
+            raise HTTPException(
+                status_code=409, detail="The edit was created for a different release manifest"
+            )
+        if payload.operation != "reconcile" and (
+            edit.state == "blocked" or _edit_has_other_uncertain_job(db, edit, parent)
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="An earlier operation on this edit has an unknown outcome; reconcile it first",
+            )
+    approval_row = None
     identity = _approval_identity(db, manifest, parent.mode)
     if payload.operation in LIVE_MUTATIONS | {"validate_edit", "reconcile", "discover_tracks"}:
         _fresh_manifest(db, manifest, parent.mode)
@@ -2341,7 +2483,7 @@ def enqueue_operation(
             "validate_edit",
             "commit_edit",
         }:
-            _require_state_predecessors(db, payload.operation, edit, manifest)
+            _require_state_predecessors(db, payload.operation, edit, manifest, operation_payload)
         if (
             payload.operation in {"update_track", "commit_edit"}
             and manifest.track.casefold() != "internal"
@@ -2362,7 +2504,7 @@ def enqueue_operation(
             identity,
             commit_confirmation,
         )
-        _require_approval(
+        approval_row = _require_approval(
             db,
             manifest,
             action,
@@ -2500,6 +2642,23 @@ def enqueue_operation(
             db.rollback()
             raise HTTPException(
                 status_code=409, detail="Another operation already owns this Play edit session"
+            )
+    if approval_row is not None:
+        # Each approval authorizes exactly one operation: consume it atomically.
+        consumed = db.execute(
+            update(PublishingApproval)
+            .where(
+                PublishingApproval.id == approval_row.id,
+                PublishingApproval.consumed_by_job_id.is_(None),
+            )
+            .values(consumed_by_job_id=operation_job.id)
+            .execution_options(synchronize_session=False)
+        ).rowcount
+        if consumed != 1:
+            db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail="This approval was already used for another operation; approve again",
             )
     db.add(
         ExternalOperationAttempt(
@@ -2692,13 +2851,11 @@ def preview_image_sync(
         raise HTTPException(
             status_code=422, detail="Image type does not match the approved asset category"
         )
-    asset_path = (Path(settings.creative_asset_dir).resolve() / asset.relative_path).resolve()
-    if (
-        not asset_path.is_relative_to(Path(settings.creative_asset_dir).resolve())
-        or not asset_path.is_file()
-        or hashlib.sha256(asset_path.read_bytes()).hexdigest() != asset.sha256
-        or not verify_asset(asset_path.read_bytes(), asset.kind)["valid"]
-    ):
+    from backend.api.routes import _asset_path
+
+    if not _asset_file_valid(asset) or not verify_asset(
+        _asset_path(asset).read_bytes(), asset.kind
+    )["valid"]:
         raise HTTPException(
             status_code=409, detail="Approved image asset failed integrity or image validation"
         )
@@ -2943,13 +3100,13 @@ def manual_reconcile_publishing(
                 if payload.observed_status == "release_present"
                 else "manually_reconciled_no_change"
             )
-            connection = db.scalar(
-                select(GooglePlayConnection).where(
-                    GooglePlayConnection.application_id == application_id
-                )
+        connection = db.scalar(
+            select(GooglePlayConnection).where(
+                GooglePlayConnection.application_id == application_id
             )
-            if connection and connection.active_edit_job_id == lock_owner_id:
-                connection.active_edit_job_id = None
+        )
+        if connection and connection.active_edit_job_id == lock_owner_id:
+            connection.active_edit_job_id = None
         _release_package_lock(db, lock_owner_id)
     else:
         # A mid-edit operation confirmed as not applied: the edit stays open and owned.
@@ -3031,6 +3188,7 @@ def execute_publishing_operation(db: Session, job: PublishingJob, manifest: Rele
             operation_payload=payload,
             edit_session_id=edit_session_id,
             preview=preview,
+            job_id=job.id,
         )
     if job.mode == "live" and manifest.track.casefold() != "internal":
         raise GooglePlayError(
@@ -3073,6 +3231,7 @@ def execute_publishing_operation(db: Session, job: PublishingJob, manifest: Rele
             )
         publisher = _publisher_with_live_guard(db, connection, manifest, job)
     else:
+        # mock and dry_run both use the local simulated adapter; dry_run never sends.
         publisher = make_publisher("mock", manifest.package_name)
     if not publisher:
         job.state, job.progress = "failed", "No Publishing API adapter is configured"
@@ -3183,7 +3342,7 @@ def execute_publishing_operation(db: Session, job: PublishingJob, manifest: Rele
             "validate_edit",
             "commit_edit",
         }:
-            _require_state_predecessors(db, operation, edit, manifest)
+            _require_state_predecessors(db, operation, edit, manifest, payload)
         if (
             _utc(edit.expires_at)
             and _utc(edit.expires_at) <= datetime.now(UTC)
@@ -3238,7 +3397,8 @@ def execute_publishing_operation(db: Session, job: PublishingJob, manifest: Rele
             if (
                 not build
                 or not path.is_file()
-                or hashlib.sha256(path.read_bytes()).hexdigest() != manifest.artifact_sha256
+                # Streamed: an AAB can be several hundred MiB.
+                or sha256_file(path) != manifest.artifact_sha256
             ):
                 raise GooglePlayError(
                     "artifact_integrity", "Selected AAB failed an independent checksum check."
@@ -3354,13 +3514,13 @@ def execute_publishing_operation(db: Session, job: PublishingJob, manifest: Rele
                 "image_type"
             ) not in allowed_image_types.get(asset.kind, set()):
                 raise GooglePlayError("image_type", "Unsupported Google Play image type.")
-            asset_path = (
-                Path(settings.creative_asset_dir).resolve() / asset.relative_path
-            ).resolve()
-            if (
-                not asset_path.is_relative_to(Path(settings.creative_asset_dir).resolve())
-                or not asset_path.is_file()
-            ):
+            from backend.api.routes import _asset_path
+
+            try:
+                asset_path = _asset_path(asset)
+            except (HTTPException, RuntimeError):
+                asset_path = None
+            if asset_path is None or not asset_path.is_file():
                 raise GooglePlayError(
                     "asset_integrity", "Store asset is missing or outside immutable storage."
                 )
@@ -3429,7 +3589,8 @@ def execute_publishing_operation(db: Session, job: PublishingJob, manifest: Rele
             snapshot = db.scalar(
                 select(TrackSnapshot)
                 .where(TrackSnapshot.edit_session_id == edit.id, TrackSnapshot.track_id == track_id)
-                .order_by(TrackSnapshot.observed_at.desc())
+                .order_by(TrackSnapshot.observed_at.desc(), TrackSnapshot.id.desc())
+                .limit(1)
             )
             if snapshot is None:
                 raise GooglePlayError(
