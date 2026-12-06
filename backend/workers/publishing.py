@@ -198,6 +198,8 @@ def process_queued_job(factory: sessionmaker, worker_id: str | None = None) -> b
                 progress="Publishing operation is running",
                 updated_at=now,
             )
+            # SQLite returns naive datetimes; never evaluate the WHERE clause in Python.
+            .execution_options(synchronize_session=False)
         )
         if changed.rowcount != 1:
             db.rollback()

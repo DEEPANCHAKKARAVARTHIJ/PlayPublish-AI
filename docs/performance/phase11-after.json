@@ -1,0 +1,105 @@
+{
+  "python": "3.13.14",
+  "database": "sqlite (file, WAL)",
+  "measured_at": "2026-12-06T10:05:37+00:00",
+  "results": [
+    {
+      "size": "small",
+      "seeded_rows": 340,
+      "applications": 5,
+      "endpoints": {
+        "summaries": {
+          "median_ms": 9.9,
+          "max_ms": 11.8,
+          "sql_statements": 13,
+          "response_bytes": 4331
+        },
+        "overview": {
+          "median_ms": 11.1,
+          "max_ms": 11.6,
+          "sql_statements": 35,
+          "response_bytes": 5731
+        },
+        "activity_first_page": {
+          "median_ms": 13.5,
+          "max_ms": 27.0,
+          "sql_statements": 13,
+          "response_bytes": 35818
+        },
+        "activity_search": {
+          "median_ms": 11.3,
+          "max_ms": 22.5,
+          "sql_statements": 13,
+          "response_bytes": 14276
+        },
+        "activity_one_app": {
+          "median_ms": 8.5,
+          "max_ms": 8.9,
+          "sql_statements": 13,
+          "response_bytes": 20115
+        },
+        "activity_category": {
+          "median_ms": 4.0,
+          "max_ms": 6.9,
+          "sql_statements": 3,
+          "response_bytes": 14476
+        },
+        "activity_export_json": {
+          "median_ms": 27.3,
+          "max_ms": 28.9,
+          "sql_statements": 13,
+          "response_bytes": 99880
+        }
+      }
+    },
+    {
+      "size": "large",
+      "seeded_rows": 31200,
+      "applications": 60,
+      "endpoints": {
+        "summaries": {
+          "median_ms": 20.5,
+          "max_ms": 23.4,
+          "sql_statements": 13,
+          "response_bytes": 52491
+        },
+        "overview": {
+          "median_ms": 12.8,
+          "max_ms": 14.2,
+          "sql_statements": 35,
+          "response_bytes": 5749
+        },
+        "activity_first_page": {
+          "median_ms": 14.5,
+          "max_ms": 17.4,
+          "sql_statements": 13,
+          "response_bytes": 34758
+        },
+        "activity_search": {
+          "median_ms": 31.8,
+          "max_ms": 224.7,
+          "sql_statements": 13,
+          "response_bytes": 35024
+        },
+        "activity_one_app": {
+          "median_ms": 12.6,
+          "max_ms": 16.4,
+          "sql_statements": 13,
+          "response_bytes": 34758
+        },
+        "activity_category": {
+          "median_ms": 6.3,
+          "max_ms": 7.8,
+          "sql_statements": 3,
+          "response_bytes": 36044
+        },
+        "activity_export_json": {
+          "median_ms": 1745.4,
+          "max_ms": 1803.2,
+          "sql_statements": 241,
+          "response_bytes": 3524282
+        }
+      }
+    }
+  ]
+}

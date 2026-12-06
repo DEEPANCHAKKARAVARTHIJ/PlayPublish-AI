@@ -1,12 +1,22 @@
 import { useEffect, useRef, useState } from 'react'
 
 type Asset = { id: string; kind: string; sha256: string; size_bytes: number; approved: boolean; integrity_valid: boolean; provenance: { origin?: string; template?: string; capture_type?: string }; validation?: { valid: boolean; policy_status: string; findings: { code: string; severity: string; details: string }[] }; download_url: string }
-type Props = { applicationId: string; applicationName: string; api: (path: string, init?: RequestInit) => Promise<Response> }
+type Props = {
+  applicationId: string; applicationName: string; api: (path: string, init?: RequestInit) => Promise<Response>
+  /** The dashboard gallery owns approval; this panel then shows no second, possibly stale, Approve control. */
+  approvalInGallery?: boolean
+  /** Changes whenever shared asset state changed elsewhere, so this panel reloads. */
+  refreshToken?: number
+  /** Called after this panel created or changed assets, so the shared gallery reloads. */
+  onChanged?: () => void
+}
 type Device = { serial: string; profile: string; disposable: boolean }
 const templates = ['minimal-arcade', 'colorful-casual', 'educational', 'neon-arcade', 'puzzle', 'clean-gameplay-showcase']
 
-export default function CreativeAssets({ applicationId, applicationName, api }: Props) {
+export default function CreativeAssets({ applicationId, applicationName, api, approvalInGallery = false, refreshToken = 0, onChanged }: Props) {
   const [assets, setAssets] = useState<Asset[]>([])
+  const activeApplication = useRef(applicationId)
+  activeApplication.current = applicationId
   const [kind, setKind] = useState('feature-graphic')
   const [template, setTemplate] = useState(templates[5])
   const [caption, setCaption] = useState('')
@@ -34,11 +44,16 @@ export default function CreativeAssets({ applicationId, applicationName, api }: 
   const [captureRunning, setCaptureRunning] = useState(false)
   const [captureId, setCaptureId] = useState('')
   async function refresh() {
+    const requestedFor = applicationId
+    const stale = () => activeApplication.current !== requestedFor
     const [assetResponse, readyResponse, scenarioResponse, buildResponse, manifestResponse] = await Promise.all([api(`/applications/${applicationId}/assets`), api(`/applications/${applicationId}/assets/templates`), api(`/applications/${applicationId}/screenshot-scenarios`), api(`/applications/${applicationId}/builds`), api(`/applications/${applicationId}/google-play/manifests`)]);
+    // Responses for an application the user has already switched away from are dropped.
+    if (stale()) return
     if (assetResponse.ok) {
-      const rows: Asset[] = await assetResponse.json(); setAssets(rows)
+      const rows: Asset[] = await assetResponse.json(); if (stale()) return; setAssets(rows)
       const previews: Record<string, string> = {}
       for (const item of rows) { const response = await api(item.download_url); if (response.ok) previews[item.id] = URL.createObjectURL(await response.blob()) }
+      if (stale()) { Object.values(previews).forEach(URL.revokeObjectURL); return }
       objectUrls.current.forEach(URL.revokeObjectURL)
       objectUrls.current = Object.values(previews)
       setImages(previews)
@@ -48,16 +63,17 @@ export default function CreativeAssets({ applicationId, applicationName, api }: 
     if (buildResponse.ok) { const rows = await buildResponse.json(); const artifacts = rows.flatMap((build: { commit_sha: string; artifacts: { id: string; sha256: string; type: string }[] }) => build.artifacts.filter(item => item.type === 'apk').map(item => ({ id: item.id, sha256: item.sha256, commit_sha: build.commit_sha }))); setApkArtifacts(artifacts) }
     if (manifestResponse.ok) { const rows = await manifestResponse.json(); setReleaseManifests(rows); if (rows.length && !releaseManifestId) setReleaseManifestId(rows[0].id) }
   }
-  useEffect(() => { void refresh(); return () => objectUrls.current.forEach(URL.revokeObjectURL) }, [applicationId])
+  useEffect(() => { void refresh() }, [applicationId, refreshToken])
+  useEffect(() => () => objectUrls.current.forEach(URL.revokeObjectURL), [])
   async function generate() {
     setNotice('Rendering deterministic local image…')
     const response = await api(`/applications/${applicationId}/assets/generate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind, template, title: applicationName, caption, background: color, accent, locale, font_scale: fontScale, source_asset_id: sourceAssetId || undefined, device_frame: deviceFrame }) })
     if (!response.ok) { setNotice((await response.json()).detail ?? 'Asset generation failed'); return }
-    setNotice('Generated image saved. This is a design asset, not a gameplay screenshot.'); await refresh()
+    setNotice('Generated image saved. This is a design asset, not a gameplay screenshot.'); await refresh(); onChanged?.()
   }
   async function approve(asset: Asset) {
     const response = await api(`/applications/${applicationId}/assets/${asset.id}/approve`, { method: 'POST' })
-    setNotice(response.ok ? 'Asset approved against its SHA-256.' : (await response.json()).detail ?? 'Approval failed'); await refresh()
+    setNotice(response.ok ? 'Asset approved against its SHA-256.' : (await response.json()).detail ?? 'Approval failed'); await refresh(); onChanged?.()
   }
   async function download(asset: Asset) {
     const response = await api(asset.download_url); if (!response.ok) { setNotice('Download integrity check failed.'); return }
@@ -84,7 +100,7 @@ export default function CreativeAssets({ applicationId, applicationName, api }: 
         if (statusResponse.ok) result = await statusResponse.json()
       }
       setNotice(`Capture ${result.status}; ${result.screenshots?.length ?? 0} actual screenshot(s) saved.${result.error_code ? ` · ${result.error_code}` : ''}`)
-      await refresh()
+      await refresh(); onChanged?.()
     } catch (error) { setNotice(error instanceof Error ? error.message : 'Capture could not run') }
     finally { setCaptureRunning(false); setCaptureId('') }
   }
@@ -104,7 +120,7 @@ export default function CreativeAssets({ applicationId, applicationName, api }: 
     const form = new FormData(); form.append('file', file)
     const response = await api(`/applications/${applicationId}/assets/source`, { method: 'POST', body: form })
     setNotice(response.ok ? 'Source image stored separately.' : (await response.json()).detail ?? 'Source upload failed')
-    if (response.ok) await refresh()
+    if (response.ok) { await refresh(); onChanged?.() }
   }
   return <section className="apps-section">
     <div className="section-heading"><div><h3>Creative assets</h3><p>Deterministic local image processing. No paid image generation is used.</p></div></div>
@@ -112,7 +128,7 @@ export default function CreativeAssets({ applicationId, applicationName, api }: 
     <section className="build-controls"><h3>Screenshot scenario editor</h3><label>Connected device<select value={deviceSerial} onChange={event => setDeviceSerial(event.target.value)}><option value="">Select device</option>{devices.map(item => <option key={item.serial} value={item.serial}>{item.serial} · {item.profile}{item.disposable ? ' · disposable candidate' : ''}</option>)}</select></label><label>Verified build APK<select value={apkId} onChange={event => setApkId(event.target.value)}><option value="">Select APK</option>{apkArtifacts.map(item => <option key={item.id} value={item.id}>{item.commit_sha.slice(0, 12)} · SHA {item.sha256.slice(0, 8)}</option>)}</select></label><label>Saved scenario<select value={scenarioId} onChange={event => setScenarioId(event.target.value)}><option value="">Select scenario</option>{scenarios.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label><label>New scenario name<input maxLength={120} value={scenarioName} onChange={event => setScenarioName(event.target.value)} /></label><label>Structured actions JSON<textarea rows={5} value={scenarioText} onChange={event => setScenarioText(event.target.value)} /></label><div><button className="filter-button" onClick={() => void saveScenario()}>Validate and save scenario</button><button className="primary-button" disabled={!deviceSerial || !apkId || !scenarioId || captureRunning} onClick={() => void capture()}>{captureRunning ? 'Capture running…' : 'Run capture'}</button>{captureRunning && captureId && <button className="row-action" onClick={() => void cancelCapture()}>Cancel capture</button>}</div>{devices.find(item => item.serial === deviceSerial)?.profile === 'physical' && <label><input type="checkbox" checked={confirmPhysical} onChange={event => setConfirmPhysical(event.target.checked)} /> I explicitly selected this physical device. Only the selected app package may be installed; no app is uninstalled.</label>}</section>
     <div className="build-controls"><label>Asset type<select value={kind} onChange={event => setKind(event.target.value)}><option value="icon">App icon (512×512)</option><option value="feature-graphic">Feature graphic (1024×500)</option><option value="marketing-screenshot">Captioned marketing layout</option><option value="phone-screenshot">Phone screenshot canvas</option><option value="tablet-screenshot">Tablet screenshot canvas</option></select></label><label>Template<select value={template} onChange={event => setTemplate(event.target.value)}>{templates.map(item => <option key={item} value={item}>{item}</option>)}</select></label><label>Source artwork (optional)<select value={sourceAssetId} onChange={event => setSourceAssetId(event.target.value)}><option value="">Generated background</option>{assets.filter(item => item.kind === 'user-source').map(item => <option key={item.id} value={item.id}>Uploaded source · {item.sha256.slice(0, 8)}</option>)}</select></label><label>Upload image<input type="file" accept="image/png,image/jpeg,image/webp" onChange={event => void uploadSource(event.target.files?.[0])} /></label><label>Background color<input type="color" value={color} onChange={event => setColor(event.target.value)} /></label><label>Accent color<input type="color" value={accent} onChange={event => setAccent(event.target.value)} /></label><label>Font scale<input type="range" min="0.5" max="2" step="0.1" value={fontScale} onChange={event => setFontScale(Number(event.target.value))} /></label><label>Caption language<select value={locale} onChange={event => setLocale(event.target.value)}><option>en-US</option><option>en-GB</option><option>hi-IN</option><option>ta-IN</option><option>es-ES</option><option>fr-FR</option></select></label><label><input type="checkbox" checked={deviceFrame} onChange={event => setDeviceFrame(event.target.checked)} /> Optional device frame</label><label>Caption / localized copy<input maxLength={100} value={caption} onChange={event => setCaption(event.target.value)} placeholder="Optional caption" /></label><button className="primary-button" onClick={() => void generate()}>Generate asset</button></div>
     {notice && <div className="notice">{notice}</div>}
-    <div className="section-heading"><h3>Asset history</h3><label>Release manifest<select value={releaseManifestId} onChange={event => setReleaseManifestId(event.target.value)}><option value="">Choose manifest</option>{releaseManifests.map(item => <option key={item.id} value={item.id}>{item.version_name} · {item.track} · {item.creative_asset_ids.length} asset(s)</option>)}</select></label><button className="filter-button" disabled={!releaseManifestId} onClick={() => void exportApproved()}>Export release assets</button></div><div className="app-list">{assets.map(asset => <article className="app-row" key={asset.id}>{images[asset.id] && <img src={images[asset.id]} alt={`${asset.kind} preview`} style={{ maxWidth: 240, maxHeight: 220, objectFit: 'contain' }} />}<div><strong>{asset.kind}</strong><p>{asset.provenance.origin} · {asset.provenance.template ?? 'original uploaded image'}</p><code>{asset.sha256.slice(0, 20)} · {asset.integrity_valid ? 'verified' : 'integrity error'}</code>{asset.validation && <p>{asset.validation.policy_status}</p>}</div><button className="row-action" onClick={() => void download(asset)}>Download</button>{asset.integrity_valid && !asset.approved && <button className="row-action" onClick={() => void approve(asset)}>Approve</button>}{asset.approved && <span>Approved ✓</span>}</article>)}</div>
+    <div className="section-heading"><h3>Asset history</h3><label>Release manifest<select value={releaseManifestId} onChange={event => setReleaseManifestId(event.target.value)}><option value="">Choose manifest</option>{releaseManifests.map(item => <option key={item.id} value={item.id}>{item.version_name} · {item.track} · {item.creative_asset_ids.length} asset(s)</option>)}</select></label><button className="filter-button" disabled={!releaseManifestId} onClick={() => void exportApproved()}>Export release assets</button></div><div className="app-list">{assets.map(asset => <article className="app-row" key={asset.id}>{images[asset.id] && <img src={images[asset.id]} alt={`${asset.kind} preview`} style={{ maxWidth: 240, maxHeight: 220, objectFit: 'contain' }} />}<div><strong>{asset.kind}</strong><p>{asset.provenance.origin} · {asset.provenance.template ?? 'original uploaded image'}</p><code>{asset.sha256.slice(0, 20)} · {asset.integrity_valid ? 'verified' : 'integrity error'}</code>{asset.validation && <p>{asset.validation.policy_status}</p>}</div><button className="row-action" onClick={() => void download(asset)}>Download</button>{asset.integrity_valid && !asset.approved && !approvalInGallery && <button className="row-action" onClick={() => void approve(asset)}>Approve</button>}{!asset.approved && approvalInGallery && <span className="muted">Approve in the gallery</span>}{asset.approved && <span>Approved ✓</span>}</article>)}</div>
     {!assets.length && <div className="empty-state">No creative assets yet.</div>}
   </section>
 }

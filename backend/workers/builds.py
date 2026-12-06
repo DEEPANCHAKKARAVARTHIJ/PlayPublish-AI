@@ -183,6 +183,8 @@ def _claim(factory: sessionmaker, worker_id: str) -> str | None:
                 error_category=None,
                 updated_at=now,
             )
+            # SQLite returns naive datetimes; never evaluate the WHERE clause in Python.
+            .execution_options(synchronize_session=False)
         )
         if claimed.rowcount != 1:
             db.rollback()

@@ -14,26 +14,25 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
-from sqlalchemy import func, select, text
+from sqlalchemy import case, func, select, text
 from sqlalchemy.orm import Session
 
+from backend.activity import CATEGORIES, CursorError, activity_page
 from backend.api.auth import current_user
 from backend.database.db import get_db
 from backend.database.models import (
     ORCHESTRATION_ACTIVE_RUN_STATES,
-    AIGenerationJob,
     AIUsageMonth,
     AIUsageRecord,
     AnalysisJob,
     AnalysisReport,
     Application,
-    AssetApproval,
     AssetVersion,
-    BrowserActionAttempt,
     BrowserJob,
     BrowserSession,
     BuildArtifact,
@@ -41,23 +40,19 @@ from backend.database.models import (
     ComplianceApproval,
     ComplianceReport,
     GooglePlayConnection,
-    OrchestrationAgentExecution,
     OrchestrationApprovalRequest,
-    OrchestrationEvent,
     OrchestrationRun,
     PlayConsolePackageLease,
     PublishingJob,
-    ReconciliationRecord,
     ReleaseManifest,
     RepositoryConnection,
-    SanitizedAuditLog,
     SigningProfile,
-    StoreListingApproval,
     StoreListingVersion,
 )
 from backend.security.secrets import redact_secrets
 from backend.settings import settings
 
+EXPORT_LIMIT = 10_000
 router = APIRouter()
 READY_COMPLIANCE = {"ready_for_submission_review", "approved_internally"}
 _CACHE: dict[str, tuple[float, object]] = {}
@@ -153,33 +148,105 @@ def _latest(db: Session, model, *conditions, order=None):
     return db.scalar(select(model).where(*conditions).order_by((order or model.created_at).desc()).limit(1))
 
 
-def _application_summary(db: Session, app: Application) -> dict:
+def _latest_by_app(db: Session, model, app_ids: list[str], *conditions) -> dict:
+    """Newest row per application in two statements (no per-application queries)."""
+    if not app_ids:
+        return {}
+    newest = (
+        select(model.application_id, func.max(model.created_at).label("at"))
+        .where(model.application_id.in_(app_ids), *conditions)
+        .group_by(model.application_id)
+        .subquery()
+    )
+    rows = db.scalars(
+        select(model)
+        .join(
+            newest,
+            (model.application_id == newest.c.application_id) & (model.created_at == newest.c.at),
+        )
+        .where(*conditions)
+    )
+    return {row.application_id: row for row in rows}
+
+
+def _summary_context(db: Session, apps: list[Application]) -> dict:
     from backend.api.routes import real_evidence_filter
 
-    analysis_job = _latest(db, AnalysisJob, AnalysisJob.application_id == app.id)
-    report = _latest(db, AnalysisReport, AnalysisReport.application_id == app.id, real_evidence_filter(app))
+    ids = [app.id for app in apps]
+    real_ids = [app.id for app in apps if not app.simulated]
+    simulated_ids = [app.id for app in apps if app.simulated]
+    reports = _latest_by_app(db, AnalysisReport, simulated_ids)
+    if real_ids:
+        reports.update(
+            _latest_by_app(db, AnalysisReport, real_ids, real_evidence_filter(SimpleNamespace(simulated=False)))
+        )
+    compliance = _latest_by_app(db, ComplianceReport, ids)
+    approved_reports = set(
+        db.scalars(
+            select(ComplianceApproval.report_id).where(
+                ComplianceApproval.report_id.in_([row.id for row in compliance.values()])
+            )
+        )
+    ) if compliance else set()
+    asset_counts: dict[str, list[int]] = {}
+    approved = AssetVersion.approved_sha256 == AssetVersion.sha256
+    for app_id, total, approved_count in db.execute(
+        select(
+            AssetVersion.application_id,
+            func.count(AssetVersion.id),
+            func.sum(case((approved, 1), else_=0)),
+        )
+        .where(AssetVersion.application_id.in_(ids))
+        .group_by(AssetVersion.application_id)
+    ):
+        asset_counts[app_id] = [int(total or 0), int(approved_count or 0)]
+    icons = _latest_by_app(db, AssetVersion, ids, AssetVersion.kind == "icon", approved)
+    return {
+        "analysis_jobs": _latest_by_app(db, AnalysisJob, ids),
+        "reports": reports,
+        "builds": _latest_by_app(db, BuildJob, ids),
+        "listings": _latest_by_app(db, StoreListingVersion, ids),
+        "compliance": compliance,
+        "approved_reports": approved_reports,
+        "manifests": _latest_by_app(db, ReleaseManifest, ids),
+        "runs": _latest_by_app(db, OrchestrationRun, ids),
+        "connections": {
+            row.application_id: row
+            for row in db.scalars(
+                select(GooglePlayConnection).where(GooglePlayConnection.application_id.in_(ids))
+            )
+        },
+        "repositories": {
+            row.application_id: row
+            for row in db.scalars(
+                select(RepositoryConnection).where(RepositoryConnection.application_id.in_(ids))
+            )
+        },
+        "assets": asset_counts,
+        "icons": icons,
+    }
+
+
+def _application_summary(db: Session, app: Application, context: dict | None = None) -> dict:
+    context = context or _summary_context(db, [app])
+    analysis_job = context["analysis_jobs"].get(app.id)
+    report = context["reports"].get(app.id)
     summary = (report.summary or {}).get("summary", {}) if report else {}
 
     def fact(key: str):
         item = summary.get(key)
         return item.get("value") if isinstance(item, dict) else None
 
-    build = _latest(db, BuildJob, BuildJob.application_id == app.id)
-    listing = _latest(db, StoreListingVersion, StoreListingVersion.application_id == app.id)
-    assets = list(db.scalars(select(AssetVersion).where(AssetVersion.application_id == app.id)))
-    approved_assets = [item for item in assets if item.approved_sha256 and item.approved_sha256 == item.sha256]
-    icon = next(
-        (item for item in sorted(approved_assets, key=lambda row: row.created_at, reverse=True) if item.kind == "icon"),
-        None,
-    )
-    compliance = _latest(db, ComplianceReport, ComplianceReport.application_id == app.id)
-    compliance_approved = bool(
-        compliance and db.scalar(select(ComplianceApproval.id).where(ComplianceApproval.report_id == compliance.id))
-    )
-    manifest = _latest(db, ReleaseManifest, ReleaseManifest.application_id == app.id)
-    run = _latest(db, OrchestrationRun, OrchestrationRun.application_id == app.id)
-    connection = db.scalar(select(GooglePlayConnection).where(GooglePlayConnection.application_id == app.id))
-    repository = db.scalar(select(RepositoryConnection).where(RepositoryConnection.application_id == app.id))
+    build = context["builds"].get(app.id)
+    listing = context["listings"].get(app.id)
+    total_assets, approved_assets = context["assets"].get(app.id, [0, 0])
+    icon = context["icons"].get(app.id)
+    compliance = context["compliance"].get(app.id)
+    compliance_approved = bool(compliance and compliance.id in context["approved_reports"])
+    manifest = context["manifests"].get(app.id)
+    run = context["runs"].get(app.id)
+    connection = context["connections"].get(app.id)
+    repository = context["repositories"].get(app.id)
     if manifest:
         readiness = "manifest_prepared"
     elif run and (run.readiness or {}).get("complete"):
@@ -209,7 +276,7 @@ def _application_summary(db: Session, app: Application) -> dict:
             "status": "approved" if listing and listing.approved_at else ("draft" if listing else "not_started"),
             "locale": listing.locale if listing else None,
         },
-        "assets": {"approved": len(approved_assets), "total": len(assets)},
+        "assets": {"approved": approved_assets, "total": total_assets},
         "compliance": {
             "status": "approved" if compliance_approved else (compliance.readiness if compliance else "not_started"),
             "missing": len((compliance.readiness_details or {}).get("missing", [])) if compliance else None,
@@ -227,8 +294,9 @@ def _application_summary(db: Session, app: Application) -> dict:
 
 @router.get("/applications/summaries")
 def application_summaries(db: Session = Depends(get_db), _: str = Depends(current_user)) -> list[dict]:
-    apps = db.scalars(select(Application).order_by(Application.created_at.desc()))
-    return [_application_summary(db, app) for app in apps]
+    apps = list(db.scalars(select(Application).order_by(Application.created_at.desc())))
+    context = _summary_context(db, apps)
+    return [_application_summary(db, app, context) for app in apps]
 
 
 @router.get("/applications/{application_id}/summary")
@@ -242,12 +310,22 @@ def application_summary(application_id: str, db: Session = Depends(get_db), _: s
 @router.get("/overview")
 def overview(request: Request, db: Session = Depends(get_db), _: str = Depends(current_user)) -> dict:
     from backend.listings import month_key
-    from backend.orchestration.routes import _independent_items
-
     apps = list(db.scalars(select(Application)))
     month = db.get(AIUsageMonth, month_key())
     pending_workflow = _count(db, OrchestrationApprovalRequest, OrchestrationApprovalRequest.state == "pending")
-    independent = sum(len(_independent_items(db, app.id)) for app in apps)
+    # Same four conditions as the approval center's independent items, counted in SQL.
+    independent = (
+        _count(
+            db, SigningProfile, SigningProfile.test_only.is_(False),
+            SigningProfile.production_approved_at.is_(None),
+        )
+        + _count(
+            db, BrowserJob, BrowserJob.execution_mode == "live",
+            BrowserJob.state.in_(("prepared", "awaiting_reapproval")),
+        )
+        + _count(db, BrowserJob, BrowserJob.state == "unknown")
+        + _count(db, PublishingJob, PublishingJob.state.in_(("unknown", "blocked")))
+    )
     artifacts_awaiting = 0
     for artifact in db.scalars(
         select(BuildArtifact).join(BuildJob, BuildArtifact.job_id == BuildJob.id).where(BuildJob.status == "completed")
@@ -258,9 +336,17 @@ def overview(request: Request, db: Session = Depends(get_db), _: str = Depends(c
         ):
             artifacts_awaiting += 1
     blockers = []
+    latest_reports = _latest_by_app(db, ComplianceReport, [app.id for app in apps])
+    approved_ids = set(
+        db.scalars(
+            select(ComplianceApproval.report_id).where(
+                ComplianceApproval.report_id.in_([row.id for row in latest_reports.values()])
+            )
+        )
+    ) if latest_reports else set()
     for app in apps:
-        report = _latest(db, ComplianceReport, ComplianceReport.application_id == app.id)
-        approved = report and db.scalar(select(ComplianceApproval.id).where(ComplianceApproval.report_id == report.id))
+        report = latest_reports.get(app.id)
+        approved = report and report.id in approved_ids
         if report and not approved and report.readiness not in READY_COMPLIANCE:
             blockers.append(
                 {
@@ -502,22 +588,6 @@ def environment_readiness(
 
 # ------------------------------------------------------------------ activity and audit
 
-CATEGORIES = (
-    "application", "workflow", "agent", "build", "ai_generation", "approval",
-    "publishing", "browser", "reconciliation", "failure", "recovery",
-)
-
-
-def _event_category(event_type: str) -> tuple[str, str]:
-    if event_type in {"step_failed", "step_retry_scheduled"}:
-        return "failure", "error" if event_type == "step_failed" else "warning"
-    if event_type in {"lease_recovered", "stale_result_discarded", "outputs_invalidated", "step_cancelling"}:
-        return "recovery", "warning"
-    if event_type.startswith("approval_") or event_type == "manual_retry":
-        return "approval", "info"
-    return "workflow", "info"
-
-
 def activity_records(
     db: Session,
     *,
@@ -526,111 +596,9 @@ def activity_records(
     q: str | None = None,
     limit: int = 100,
 ) -> list[dict]:
-    names = {app.id: app.name for app in db.scalars(select(Application))}
-    per_source = min(max(limit, 20), 300)
-    records: list[dict] = []
-
-    def add(at, cat, kind, app_id, summary, severity="info", ref_type=None, ref_id=None, actor=None):
-        records.append(
-            {
-                "id": f"{ref_type or kind}:{ref_id or len(records)}:{kind}",
-                "at": _iso(at),
-                "category": cat,
-                "kind": kind,
-                "application_id": app_id,
-                "application": names.get(app_id),
-                "summary": redact_secrets(str(summary), limit=400),
-                "severity": severity,
-                "ref": {"type": ref_type, "id": ref_id} if ref_id else None,
-                "actor": actor,
-            }
-        )
-
-    def scoped(query, column):
-        return query.where(column == application_id) if application_id else query
-
-    run_apps = {row.id: row.application_id for row in db.scalars(select(OrchestrationRun))}
-    events = select(OrchestrationEvent).order_by(OrchestrationEvent.created_at.desc()).limit(per_source)
-    if application_id:
-        events = events.where(OrchestrationEvent.run_id.in_([key for key, value in run_apps.items() if value == application_id]))
-    for row in db.scalars(events):
-        cat, severity = _event_category(row.event_type)
-        add(row.created_at, cat, row.event_type, run_apps.get(row.run_id), row.message, severity, "workflow_run", row.run_id)
-    executions = select(OrchestrationAgentExecution).order_by(OrchestrationAgentExecution.started_at.desc()).limit(per_source)
-    for row in db.scalars(executions):
-        app_id = run_apps.get(row.run_id)
-        if application_id and app_id != application_id:
-            continue
-        severity = "error" if row.outcome in {"failed", "unknown"} else "info"
-        add(
-            row.started_at, "agent", row.agent_key, app_id,
-            f"{row.agent_key} attempt {row.attempt_number}: {row.outcome}"
-            + (f" ({row.duration_ms} ms)" if row.duration_ms else "")
-            + (" [simulated]" if row.simulated else ""),
-            severity, "workflow_run", row.run_id,
-        )
-    for row in db.scalars(scoped(select(AnalysisJob).order_by(AnalysisJob.created_at.desc()).limit(per_source), AnalysisJob.application_id)):
-        add(row.updated_at or row.created_at, "application", "analysis", row.application_id,
-            f"Analysis {row.status} for commit {row.commit_sha[:12]}", "error" if row.status == "failed" else "info",
-            "analysis_job", row.id)
-    for row in db.scalars(scoped(select(BuildJob).order_by(BuildJob.created_at.desc()).limit(per_source), BuildJob.application_id)):
-        add(row.updated_at or row.created_at, "build", "build", row.application_id,
-            f"{row.variant} {row.build_type.upper()} build {row.status} at {row.commit_sha[:12]}"
-            + (f" ({row.error_category})" if row.error_category else ""),
-            "error" if row.status == "failed" else "info", "build_job", row.id)
-    for row in db.scalars(scoped(select(AIGenerationJob).order_by(AIGenerationJob.created_at.desc()).limit(per_source), AIGenerationJob.application_id)):
-        add(row.completed_at or row.created_at, "ai_generation", "listing_generation", row.application_id,
-            f"{row.mode} generation ({row.model}) {row.status}; cost ${row.cost_usd:.4f}"
-            + (" (estimate)" if row.cost_is_estimate else ""),
-            "error" if row.status == "failed" else "info", "ai_generation_job", row.id)
-    for row in db.scalars(select(StoreListingApproval).order_by(StoreListingApproval.approved_at.desc()).limit(per_source)):
-        version = db.get(StoreListingVersion, row.version_id)
-        if version and (not application_id or version.application_id == application_id):
-            add(row.approved_at, "approval", "listing_approved", version.application_id,
-                f"{version.locale} listing approved (sha256 {row.content_sha256[:12]})", "info",
-                "listing_version", version.id, row.approved_by)
-    for row in db.scalars(select(AssetApproval).order_by(AssetApproval.created_at.desc()).limit(per_source)):
-        asset = db.get(AssetVersion, row.asset_version_id)
-        if asset and (not application_id or asset.application_id == application_id):
-            add(row.created_at, "approval", "asset_approved", asset.application_id,
-                f"{asset.kind} approved (sha256 {row.sha256[:12]})", "info", "asset", asset.id, row.approved_by)
-    for row in db.scalars(select(ComplianceApproval).order_by(ComplianceApproval.approved_at.desc()).limit(per_source)):
-        report = db.get(ComplianceReport, row.report_id)
-        if report and (not application_id or report.application_id == application_id):
-            add(row.approved_at, "approval", "compliance_approved", report.application_id,
-                "Compliance report approved internally (not a Google Play decision)", "info",
-                "compliance_report", report.id, row.approved_by)
-    for row in db.scalars(scoped(select(SanitizedAuditLog).order_by(SanitizedAuditLog.created_at.desc()).limit(per_source), SanitizedAuditLog.application_id)):
-        if row.action.startswith("console_") and "reconciliation" not in row.action:
-            cat = "browser"
-        elif "reconcil" in row.action:
-            cat = "reconciliation"
-        else:
-            cat = "publishing"
-        add(row.created_at, cat, row.action, row.application_id, f"{row.action.replace('_', ' ')}: {row.state}",
-            "warning" if row.state in {"unknown", "unresolved", "blocked"} else "info", "audit", row.id, row.actor)
-    attempts = select(BrowserActionAttempt).order_by(BrowserActionAttempt.started_at.desc()).limit(per_source)
-    for row in db.scalars(attempts):
-        job = db.get(BrowserJob, row.job_id)
-        if job and (not application_id or job.application_id == application_id):
-            add(row.completed_at or row.started_at, "browser", row.action_type, job.application_id,
-                f"Browser {row.action_type}: {row.state}", "error" if row.state in {"failed", "unknown"} else "info",
-                "browser_job", job.id)
-    for row in db.scalars(scoped(select(ReconciliationRecord).order_by(ReconciliationRecord.confirmed_at.desc()).limit(per_source), ReconciliationRecord.application_id)):
-        add(row.confirmed_at, "reconciliation", "manual_reconciliation", row.application_id,
-            f"Manual reconciliation: {row.observed_status}" + (" (lock released)" if row.lock_released else ""),
-            "warning" if row.observed_status == "unresolved" else "info", "reconciliation", row.id, row.confirmed_by)
-    if category:
-        records = [item for item in records if item["category"] == category]
-    if q:
-        needle = q.casefold()
-        records = [
-            item for item in records
-            if needle in item["summary"].casefold() or needle in (item["application"] or "").casefold()
-            or needle in item["kind"].casefold()
-        ]
-    records.sort(key=lambda item: item["at"] or "", reverse=True)
-    return records[:limit]
+    return activity_page(db, application_id=application_id, category=category, q=q, limit=limit)[
+        "records"
+    ]
 
 
 @router.get("/activity")
@@ -639,15 +607,19 @@ def activity(
     category: str | None = Query(default=None, max_length=40),
     q: str | None = Query(default=None, max_length=120),
     limit: int = Query(default=100, ge=1, le=500),
+    cursor: str | None = Query(default=None, max_length=400),
     db: Session = Depends(get_db),
     _: str = Depends(current_user),
 ) -> dict:
     if category and category not in CATEGORIES:
         raise HTTPException(status_code=422, detail="Unknown activity category")
-    return {
-        "records": activity_records(db, application_id=application_id, category=category, q=q, limit=limit),
-        "categories": list(CATEGORIES),
-    }
+    try:
+        page = activity_page(
+            db, application_id=application_id, category=category, q=q, limit=limit, cursor=cursor
+        )
+    except CursorError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {**page, "categories": list(CATEGORIES)}
 
 
 @router.get("/activity/export")
@@ -661,7 +633,18 @@ def export_activity(
 ):
     if category and category not in CATEGORIES:
         raise HTTPException(status_code=422, detail="Unknown activity category")
-    records = activity_records(db, application_id=application_id, category=category, q=q, limit=500)
+    # Exports page through the full history (bounded) instead of one in-memory window.
+    records: list[dict] = []
+    cursor = None
+    while len(records) < EXPORT_LIMIT:
+        page = activity_page(
+            db, application_id=application_id, category=category, q=q, limit=500, cursor=cursor
+        )
+        records.extend(page["records"])
+        cursor = page["next_cursor"]
+        if not cursor:
+            break
+    records = records[:EXPORT_LIMIT]
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     notice = (
         "Sanitized PlayPublish AI audit export. Record identifiers, states and summaries only; "

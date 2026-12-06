@@ -8,6 +8,7 @@ fixture pages are not evidence of compatibility with the real Play Console UI.
 from __future__ import annotations
 
 import io
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlsplit
@@ -26,7 +27,13 @@ from backend.console_agent import (
 from backend.main import create_app
 from backend.settings import settings
 
-playwright_api = pytest.importorskip("playwright.sync_api")
+# The CI browser-acceptance job sets REQUIRE_BROWSER_TESTS=1: a missing Playwright or
+# Chromium then fails the job instead of being reported as a skip.
+REQUIRE_BROWSER = os.environ.get("REQUIRE_BROWSER_TESTS") == "1"
+if REQUIRE_BROWSER:
+    import playwright.sync_api as playwright_api
+else:
+    playwright_api = pytest.importorskip("playwright.sync_api")
 
 FIXTURES = Path(__file__).parent / "fixtures" / "play_console"
 DEVELOPER = "4815162342"
@@ -83,6 +90,8 @@ class FixtureRuntime(PlaywrightRuntime):
 def _browser_ready() -> None:
     with playwright_api.sync_playwright() as playwright:
         if not Path(playwright.chromium.executable_path).is_file():
+            if REQUIRE_BROWSER:
+                pytest.fail("REQUIRE_BROWSER_TESTS=1 but the approved Chromium binary is missing")
             pytest.skip("Approved Chromium binary is not installed")
 
 

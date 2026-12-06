@@ -113,9 +113,12 @@ def main() -> int:
             )
             if code:
                 raise SystemExit("bundletool could not extract the base manifest")
+            if "<!DOCTYPE" in out or "<!ENTITY" in out:
+                raise SystemExit("bundletool returned a manifest with unsafe XML declarations")
             manifest.write_text(out, encoding="utf-8")
             try:
-                root = ElementTree.parse(manifest).getroot()
+                # Declarations are rejected above, so no entity expansion can occur.
+                root = ElementTree.parse(manifest).getroot()  # nosec B314
             except ElementTree.ParseError as exc:
                 raise SystemExit("bundletool returned an unreadable manifest") from exc
         android = "{http://schemas.android.com/apk/res/android}"

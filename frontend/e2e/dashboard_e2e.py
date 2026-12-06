@@ -1,7 +1,7 @@
 """Browser-based dashboard journey against the controlled fixture backend.
 
 Usage (from the repository root, after an operator-approved Chromium install):
-    python frontend/e2e/dashboard_e2e.py [--screenshots docs/screenshots/phase10]
+    python frontend/e2e/dashboard_e2e.py [--screenshots docs/screenshots/phase11]
 
 Builds the production dashboard, starts the fixture backend and Vite preview, then
 drives a complete simulated user journey in Chromium with assertions at each stage
@@ -244,7 +244,7 @@ def journey(page: Page, out: Path) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--screenshots", default=str(REPO / "docs" / "screenshots" / "phase10"))
+    parser.add_argument("--screenshots", default=str(REPO / "docs" / "screenshots" / "phase11"))
     args = parser.parse_args()
     out = Path(args.screenshots)
     out.mkdir(parents=True, exist_ok=True)

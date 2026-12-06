@@ -57,6 +57,7 @@ export default function Assets({ api, appId, app }: PageContext) {
   const [order, setOrder] = useState<string[]>([])
   const [message, setMessage] = useState('')
   const [approving, setApproving] = useState<string | null>(null)
+  const [approvals, setApprovals] = useState(0)
   useEffect(() => { if (appId) setOrder(readReleaseSelection(appId)) }, [appId])
   const releases = useMemo(() => [...new Set((assets.data ?? []).map(item => item.provenance?.release_binding?.commit_sha).filter(Boolean) as string[])], [assets.data])
   if (!appId) return <><PageHeader title="Creative Assets" /><NoApplication /></>
@@ -74,7 +75,7 @@ export default function Assets({ api, appId, app }: PageContext) {
   }
   async function approve(asset: Asset) {
     setApproving(asset.id)
-    try { await sendJson(api, `/applications/${appId}/assets/${asset.id}/approve`, 'POST'); setMessage(`${asset.kind} approved against SHA-256 ${asset.sha256.slice(0, 12)}.`); await assets.reload() }
+    try { await sendJson(api, `/applications/${appId}/assets/${asset.id}/approve`, 'POST'); setMessage(`${asset.kind} approved against SHA-256 ${asset.sha256.slice(0, 12)}.`); await assets.reload(); setApprovals(value => value + 1) }
     catch (failure) { setMessage(failure instanceof Error ? failure.message : 'Approval failed') }
     finally { setApproving(null) }
   }
@@ -133,7 +134,7 @@ export default function Assets({ api, appId, app }: PageContext) {
           })}
         </div>
       </Card>
-      <div className="legacy"><CreativeAssets applicationId={appId} applicationName={app?.name ?? ''} api={api} /></div>
+      <div className="legacy"><CreativeAssets applicationId={appId} applicationName={app?.name ?? ''} api={api} approvalInGallery refreshToken={approvals} onChanged={() => void assets.reload()} /></div>
     </>
   )
 }

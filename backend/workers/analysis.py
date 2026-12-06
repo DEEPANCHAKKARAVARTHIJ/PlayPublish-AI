@@ -151,6 +151,8 @@ def process_queued_job(
                 deadline_at=deadline,
                 updated_at=now,
             )
+            # SQLite returns naive datetimes; never evaluate the WHERE clause in Python.
+            .execution_options(synchronize_session=False)
         )
         if changed.rowcount != 1:
             db.rollback()

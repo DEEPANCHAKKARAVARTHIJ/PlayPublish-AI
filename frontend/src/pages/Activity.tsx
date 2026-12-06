@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Download } from 'lucide-react'
 import { downloadBlob, getJson, useResource } from '../app/api'
 import type { PageContext } from '../app/App'
@@ -14,8 +14,27 @@ export default function ActivityPage({ api, appId }: PageContext) {
   if (category) params.set('category', category)
   if (search) params.set('q', search)
   const qs = params.toString()
-  const feed = useResource(() => getJson<{ records: ActivityRecord[]; categories: string[] }>(api, `/activity?limit=200${qs ? `&${qs}` : ''}`), [api, qs], 15000)
+  type Page = { records: ActivityRecord[]; categories: string[]; next_cursor: string | null }
+  const feed = useResource(() => getJson<Page>(api, `/activity?limit=100${qs ? `&${qs}` : ''}`), [api, qs], 15000)
   const [error, setError] = useState('')
+  // Older pages are fetched with the server cursor and kept until the filters change.
+  const [older, setOlder] = useState<{ records: ActivityRecord[]; cursor: string | null } | null>(null)
+  const [loadingMore, setLoadingMore] = useState(false)
+  useEffect(() => { setOlder(null) }, [qs, api])
+  const cursor = older ? older.cursor : feed.data?.next_cursor ?? null
+  const records = [...(feed.data?.records ?? []), ...(older?.records ?? [])]
+  const loadMore = async () => {
+    if (!cursor) return
+    setLoadingMore(true)
+    try {
+      const page = await getJson<Page>(api, `/activity?limit=100&cursor=${encodeURIComponent(cursor)}${qs ? `&${qs}` : ''}`)
+      setOlder(previous => ({ records: [...(previous?.records ?? []), ...page.records], cursor: page.next_cursor }))
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : 'Older activity could not be loaded')
+    } finally {
+      setLoadingMore(false)
+    }
+  }
   const exportAs = (format: 'json' | 'text') => downloadBlob(api, `/activity/export?format=${format}${qs ? `&${qs}` : ''}`, `playpublish-audit.${format === 'json' ? 'json' : 'txt'}`).catch(failure => setError(String(failure)))
   return (
     <>
@@ -34,11 +53,11 @@ export default function ActivityPage({ api, appId }: PageContext) {
       </Card>
       {feed.error && <ErrorState message={feed.error} onRetry={() => void feed.reload()} />}
       {feed.loading && !feed.data && <Loading label="Loading activity" />}
-      {feed.data && feed.data.records.length === 0 && <EmptyState title="No matching activity" />}
-      {feed.data && feed.data.records.length > 0 && (
-        <Card title={`Timeline (${feed.data.records.length})`} label="Activity timeline">
+      {feed.data && records.length === 0 && <EmptyState title="No matching activity" />}
+      {feed.data && records.length > 0 && (
+        <Card title={`Timeline (${records.length}${cursor ? '+' : ''})`} label="Activity timeline">
           <ol className="timeline">
-            {feed.data.records.map(item => (
+            {records.map(item => (
               <li key={item.id} className={`severity-${item.severity}`}>
                 <time>{formatTime(item.at)}</time>
                 <span className={`badge tone-${item.severity === 'error' ? 'danger' : item.severity === 'warning' ? 'warning' : 'neutral'}`}>{humanize(item.category)}</span>
@@ -46,6 +65,7 @@ export default function ActivityPage({ api, appId }: PageContext) {
               </li>
             ))}
           </ol>
+          {cursor && <button type="button" className="btn" disabled={loadingMore} onClick={() => void loadMore()}>{loadingMore ? 'Loading…' : 'Load older activity'}</button>}
         </Card>
       )}
     </>

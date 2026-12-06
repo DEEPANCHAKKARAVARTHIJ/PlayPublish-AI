@@ -46,7 +46,7 @@ def validate_with_trusted_tools(
         "--cpus=1",
         "--user=10001:10001",
         "--tmpfs",
-        "/tmp:rw,nosuid,nodev,size=64m,uid=10001,gid=10001",
+        "/tmp:rw,nosuid,nodev,size=64m,uid=10001,gid=10001",  # nosec B108
         "--mount",
         f"type=bind,src={resolved},dst=/input/artifact,readonly",
         "--entrypoint=/usr/local/bin/playpublish-validate",

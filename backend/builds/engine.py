@@ -586,7 +586,7 @@ def run_isolated_build(
         "--tmpfs",
         "/home/build:rw,nosuid,nodev,size=256m,uid=10001,gid=10001,mode=700",
         "--tmpfs",
-        "/tmp:rw,nosuid,nodev,size=512m,uid=10001,gid=10001,mode=1777",
+        "/tmp:rw,nosuid,nodev,size=512m,uid=10001,gid=10001,mode=1777",  # nosec B108
         "--mount",
         f"type=volume,source={volume},target=/gradle-cache",
         *_worker_container_environment_flags(image),
