@@ -100,3 +100,48 @@ def test_request_sent_marker_distinguishes_pre_request_failures():
     mark_request_sent(job.id)
     assert request_was_sent(job.id) is True
     assert request_was_sent(job.id) is False  # consumed
+
+
+def test_images_upload_only_in_the_approved_manifest_order(env):  # noqa: F811
+    import pytest
+    from fastapi import HTTPException
+
+    from backend.database.models import AssetVersion, ImageUploadRecord
+    from backend.publishing import _require_upload_order
+
+    with env.factory() as db:
+        manifest = _manifest(db, env.app_id)
+        shots = []
+        for index in range(2):
+            asset = AssetVersion(
+                application_id=env.app_id, kind="phone-screenshot", relative_path=f"s{index}.png",
+                sha256=f"{index:064x}", size_bytes=1,
+            )
+            db.add(asset)
+            db.flush()
+            shots.append(asset.id)
+        manifest.creative_asset_ids = list(shots)
+        creator = PublishingJob(
+            application_id=env.app_id, manifest_id=manifest.id, mode="mock",
+            idempotency_key="create-order", operation="create_edit", state="completed",
+        )
+        db.add(creator)
+        db.flush()
+        edit = PlayEditSession(
+            application_id=env.app_id, job_id=creator.id, edit_id="edit-order", mode="mock",
+            package_name=PACKAGE, credential_identity_hash="c" * 64, state="open",
+        )
+        db.add(edit)
+        db.flush()
+        with pytest.raises(HTTPException) as early:
+            _require_upload_order(db, edit, manifest, {"asset_id": shots[1]})
+        assert early.value.status_code == 409 and "order" in early.value.detail
+        with pytest.raises(HTTPException):
+            _require_upload_order(db, edit, manifest, {"asset_id": "not-in-manifest"})
+        _require_upload_order(db, edit, manifest, {"asset_id": shots[0]})
+        db.add(ImageUploadRecord(
+            edit_session_id=edit.id, asset_version_id=shots[0], locale="en-US",
+            image_type="phoneScreenshots", state="simulated",
+        ))
+        db.flush()
+        _require_upload_order(db, edit, manifest, {"asset_id": shots[1]})

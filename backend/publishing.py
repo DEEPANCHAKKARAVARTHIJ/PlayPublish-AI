@@ -124,6 +124,9 @@ class ManifestRequest(BaseModel):
     listing_version_id: str = Field(min_length=1, max_length=36)
     # Additional approved localized listing versions (one per locale) for the same commit.
     additional_listing_version_ids: list[str] = Field(default_factory=list, max_length=20)
+    # Approved locales for this commit that the developer deliberately leaves out. Any other
+    # approved locale must be included, so none is dropped silently.
+    excluded_listing_locales: list[str] = Field(default_factory=list, max_length=30)
     compliance_report_id: str = Field(min_length=1, max_length=36)
     creative_asset_ids: list[str] = Field(default_factory=list, max_length=30)
     track: str = Field(min_length=1, max_length=120)
@@ -378,7 +381,8 @@ def _require_approval(
     edit_session_id: str | None = None,
     preview: dict | None = None,
     developer_authorized: bool = True,
-) -> None:
+    job_id: str | None = None,
+) -> PublishingApproval:
     expected = _approval_fingerprint(
         manifest,
         action,
@@ -406,11 +410,14 @@ def _require_approval(
         or row.preview_fingerprint != _canonical(preview or {})
         or not row.developer_authorized
         or (_utc(row.expires_at) is not None and _utc(row.expires_at) <= datetime.now(UTC))
+        # At execution the approval must be the one this job consumed when it was enqueued.
+        or (job_id is not None and row.consumed_by_job_id != job_id)
     ):
         raise HTTPException(
             status_code=409,
             detail=f"Fresh operation-specific approval for {action} is required for this mode, credential, package, payload, edit and destination",
         )
+    return row
 
 
 def _approval_preview(
@@ -457,11 +464,16 @@ def _approval_preview(
         preview["after"] = row.after_snapshot
         preview["locale"] = row.locale
     elif action == "track_update":
+        # The newest snapshot, exactly as the executor selects it. Its id is part of the
+        # approved preview, so a newer observation after approval invalidates the approval.
         snapshot = db.scalar(
-            select(TrackSnapshot).where(
+            select(TrackSnapshot)
+            .where(
                 TrackSnapshot.edit_session_id == edit_session_id,
                 TrackSnapshot.track_id == operation_payload.get("track"),
             )
+            .order_by(TrackSnapshot.observed_at.desc(), TrackSnapshot.id.desc())
+            .limit(1)
         )
         if not snapshot:
             raise HTTPException(
@@ -482,6 +494,7 @@ def _approval_preview(
         if manifest.manifest.get("rollout_fraction") is not None:
             new_release["userFraction"] = manifest.manifest["rollout_fraction"]
         preview["before"] = before
+        preview["snapshot_id"] = snapshot.id
         preview["after"] = {
             "track": manifest.track,
             "releases": old_releases + [new_release],
@@ -578,6 +591,7 @@ def _fresh_manifest(db: Session, manifest: ReleaseManifest, mode: str) -> dict:
         analysis_report_id=manifest.analysis_report_id,
         listing_version_id=manifest.listing_version_id,
         additional_listing_version_ids=_additional_listing_ids(manifest),
+        excluded_listing_locales=list((manifest.manifest or {}).get("excluded_listing_locales", [])),
         compliance_report_id=manifest.compliance_report_id,
         creative_asset_ids=list(manifest.creative_asset_ids or []),
         track=manifest.track,
@@ -729,8 +743,47 @@ def _completed_edit_operations(db: Session, edit: PlayEditSession) -> set[str]:
     return completed
 
 
+def _require_upload_order(
+    db: Session, edit: PlayEditSession, manifest: ReleaseManifest, operation_payload: dict
+) -> None:
+    """Images of one kind are uploaded in the manifest's approved order: every earlier
+    asset of the same kind must already be uploaded to this edit."""
+    asset_id = operation_payload.get("asset_id")
+    order = list(manifest.creative_asset_ids or [])
+    if asset_id not in order:
+        raise HTTPException(status_code=409, detail="The image is not part of this release manifest")
+    asset = db.get(AssetVersion, asset_id)
+    uploaded = {
+        row.asset_version_id
+        for row in db.scalars(
+            select(ImageUploadRecord).where(
+                ImageUploadRecord.edit_session_id == edit.id,
+                ImageUploadRecord.state.in_(
+                    {"uploaded"} if edit.mode == "live" else {"uploaded", "simulated"}
+                ),
+            )
+        )
+    }
+    earlier = order[: order.index(asset_id)]
+    kinds = {
+        row.id: row.kind
+        for row in db.scalars(select(AssetVersion).where(AssetVersion.id.in_(earlier)))
+    } if earlier else {}
+    pending = [item for item in earlier if kinds.get(item) == asset.kind and item not in uploaded]
+    if pending:
+        raise HTTPException(
+            status_code=409,
+            detail="Upload images in the approved manifest order; earlier "
+            f"{asset.kind} assets are not uploaded yet",
+        )
+
+
 def _require_state_predecessors(
-    db: Session, operation: str, edit: PlayEditSession, manifest: ReleaseManifest
+    db: Session,
+    operation: str,
+    edit: PlayEditSession,
+    manifest: ReleaseManifest,
+    operation_payload: dict | None = None,
 ) -> None:
     completed = _completed_edit_operations(db, edit)
     required = set(manifest.required_operations or [])
@@ -738,6 +791,8 @@ def _require_state_predecessors(
         raise HTTPException(
             status_code=409, detail="This edit is not open for the requested operation"
         )
+    if operation == "upload_image" and operation_payload is not None:
+        _require_upload_order(db, edit, manifest, operation_payload)
     if operation in {"sync_listing", "upload_image", "update_track"}:
         if "upload_aab" not in completed:
             raise HTTPException(
@@ -913,6 +968,26 @@ def _approved_localized_listings(
             )
         locales.add(version.locale)
         selected.append(version)
+    approved_locales = set(
+        db.scalars(
+            select(StoreListingVersion.locale).where(
+                StoreListingVersion.application_id == app.id,
+                StoreListingVersion.source_commit_sha == primary.source_commit_sha,
+                StoreListingVersion.analysis_report_id == primary.analysis_report_id,
+                StoreListingVersion.approved_at.is_not(None),
+            )
+        )
+    )
+    missing = sorted(approved_locales - locales - set(payload.excluded_listing_locales))
+    if missing:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Approved listings for this commit are not in the manifest: "
+                + ", ".join(missing)
+                + ". Include them or list them in excluded_listing_locales."
+            ),
+        )
     return selected
 
 
@@ -1261,6 +1336,7 @@ def _manifest_ready(
             {"id": item.id, "locale": item.locale, "content_sha256": item.content_sha256}
             for item in sorted(listing_versions, key=lambda row: row.locale)
         ],
+        "excluded_listing_locales": sorted(set(payload.excluded_listing_locales)),
         "approved_creative_assets": [
             {"id": item.id, "sha256": item.sha256, "kind": item.kind} for item in selected_assets
         ],
@@ -1418,6 +1494,7 @@ def _publisher_with_live_guard(
                 operation_payload=operation_payload,
                 edit_session_id=edit_session_id,
                 preview=preview,
+                job_id=current_job.id,
             )
 
     publisher = make_publisher(
@@ -2162,6 +2239,7 @@ def approve_manifest_action(
         )
         approval.developer_authorized, approval.expires_at = True, now + timedelta(minutes=10)
         approval.approved_by, approval.approved_at = user, now
+        approval.consumed_by_job_id = None
     else:
         approval = PublishingApproval(
             application_id=application_id,
@@ -2385,6 +2463,7 @@ def enqueue_operation(
                 status_code=409,
                 detail="An earlier operation on this edit has an unknown outcome; reconcile it first",
             )
+    approval_row = None
     identity = _approval_identity(db, manifest, parent.mode)
     if payload.operation in LIVE_MUTATIONS | {"validate_edit", "reconcile", "discover_tracks"}:
         _fresh_manifest(db, manifest, parent.mode)
@@ -2396,7 +2475,7 @@ def enqueue_operation(
             "validate_edit",
             "commit_edit",
         }:
-            _require_state_predecessors(db, payload.operation, edit, manifest)
+            _require_state_predecessors(db, payload.operation, edit, manifest, operation_payload)
         if (
             payload.operation in {"update_track", "commit_edit"}
             and manifest.track.casefold() != "internal"
@@ -2417,7 +2496,7 @@ def enqueue_operation(
             identity,
             commit_confirmation,
         )
-        _require_approval(
+        approval_row = _require_approval(
             db,
             manifest,
             action,
@@ -2555,6 +2634,23 @@ def enqueue_operation(
             db.rollback()
             raise HTTPException(
                 status_code=409, detail="Another operation already owns this Play edit session"
+            )
+    if approval_row is not None:
+        # Each approval authorizes exactly one operation: consume it atomically.
+        consumed = db.execute(
+            update(PublishingApproval)
+            .where(
+                PublishingApproval.id == approval_row.id,
+                PublishingApproval.consumed_by_job_id.is_(None),
+            )
+            .values(consumed_by_job_id=operation_job.id)
+            .execution_options(synchronize_session=False)
+        ).rowcount
+        if consumed != 1:
+            db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail="This approval was already used for another operation; approve again",
             )
     db.add(
         ExternalOperationAttempt(
@@ -3086,6 +3182,7 @@ def execute_publishing_operation(db: Session, job: PublishingJob, manifest: Rele
             operation_payload=payload,
             edit_session_id=edit_session_id,
             preview=preview,
+            job_id=job.id,
         )
     if job.mode == "live" and manifest.track.casefold() != "internal":
         raise GooglePlayError(
@@ -3239,7 +3336,7 @@ def execute_publishing_operation(db: Session, job: PublishingJob, manifest: Rele
             "validate_edit",
             "commit_edit",
         }:
-            _require_state_predecessors(db, operation, edit, manifest)
+            _require_state_predecessors(db, operation, edit, manifest, payload)
         if (
             _utc(edit.expires_at)
             and _utc(edit.expires_at) <= datetime.now(UTC)
@@ -3486,7 +3583,8 @@ def execute_publishing_operation(db: Session, job: PublishingJob, manifest: Rele
             snapshot = db.scalar(
                 select(TrackSnapshot)
                 .where(TrackSnapshot.edit_session_id == edit.id, TrackSnapshot.track_id == track_id)
-                .order_by(TrackSnapshot.observed_at.desc())
+                .order_by(TrackSnapshot.observed_at.desc(), TrackSnapshot.id.desc())
+                .limit(1)
             )
             if snapshot is None:
                 raise GooglePlayError(

@@ -507,6 +507,21 @@ def test_release_fixture_executes_and_audits_complete_lifecycle(
                 version_id=listing.id, approved_by="developer", content_sha256=canonical_listing
             )
         )
+        # A second approved locale for the same commit: the manifest may not drop it silently.
+        german = StoreListingVersion(
+            draft_id=listing_draft.id, version_number=2, locale="de-DE", content=listing_content,
+            application_id=app.id, source_commit_sha=commit, analysis_report_id=analysis.id,
+            confirmed_facts_snapshot={}, provider="mock", model="mock", prompt_version="1",
+            content_sha256=canonical_listing, provenance_verified=True,
+            approved_at=datetime.now(UTC), approved_by="developer",
+        )
+        db.add(german)
+        db.flush()
+        db.add(
+            StoreListingApproval(
+                version_id=german.id, approved_by="developer", content_sha256=canonical_listing
+            )
+        )
         asset_path = asset_root / app.id / "icon.png"
         asset_path.parent.mkdir(parents=True, exist_ok=True)
         Image.new("RGBA", (512, 512), (50, 120, 200, 255)).save(asset_path, format="PNG")
@@ -649,6 +664,16 @@ def test_release_fixture_executes_and_audits_complete_lifecycle(
         monkeypatch.setattr("backend.publishing.make_publisher", fake_publisher)
 
     base = f"/api/v1/applications/{application_id}/google-play"
+    manifest_request = {
+        "artifact_id": evidence_ids["artifact"],
+        "analysis_report_id": evidence_ids["analysis"],
+        "listing_version_id": evidence_ids["listing"],
+        "compliance_report_id": evidence_ids["compliance"],
+        "creative_asset_ids": [asset.id],
+        "track": "internal",
+    }
+    dropped = client.post(base + "/manifests", headers=headers, json=manifest_request)
+    assert dropped.status_code == 409 and "de-DE" in dropped.json()["detail"]
     manifest_result = client.post(
         base + "/manifests",
         headers=headers,
@@ -658,6 +683,7 @@ def test_release_fixture_executes_and_audits_complete_lifecycle(
             "listing_version_id": evidence_ids["listing"],
             "compliance_report_id": evidence_ids["compliance"],
             "creative_asset_ids": [asset.id],
+            "excluded_listing_locales": ["de-DE"],
             "track": "internal",
             "release_notes": {"en-US": "Initial test"},
             "intended_status": "draft",
@@ -772,6 +798,13 @@ def test_release_fixture_executes_and_audits_complete_lifecycle(
     validate_payload = {"edit_session_id": edit_id}
     approve("validate_edit", validate_payload, edit_id)
     run("validate_edit", validate_payload, "lifecycle-validate-001")
+    # Approvals are single use: the same approval cannot authorize a second operation.
+    reused = client.post(
+        f"{base}/jobs/{parent_job_id}/operations",
+        headers={**headers, "Idempotency-Key": "lifecycle-validate-002"},
+        json={"operation": "validate_edit", "payload": validate_payload},
+    )
+    assert reused.status_code == 409 and "already used" in reused.json()["detail"]
     commit_payload = {"edit_session_id": edit_id, "confirm_no_unrelated_pending_changes": True}
     approve("commit_edit", commit_payload, edit_id, confirm=True)
     run("commit_edit", commit_payload, "lifecycle-commit-001")

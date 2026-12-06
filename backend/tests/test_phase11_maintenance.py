@@ -45,7 +45,7 @@ def test_backup_verify_and_restore_round_trip(populated):
     backup = maintenance.backup(url, tmp_path / "backups")
     manifest = json.loads(backup.with_suffix(".json").read_text())
     assert manifest["integrity_check"] == "ok" and manifest["table_counts"]["applications"] == 3
-    assert manifest["alembic_revision"] == "20261206_0015"
+    assert manifest["alembic_revision"] == maintenance.integrity(url)["migration_head"]
     assert maintenance.verify(backup)["valid"] is True
     restored = maintenance.restore(backup, f"sqlite:///{(tmp_path / 'restored.db').as_posix()}")
     with sqlite3.connect(restored) as connection:

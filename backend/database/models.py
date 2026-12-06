@@ -947,6 +947,8 @@ class PublishingApproval(Base):
     developer_authorized: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     external_change_preview: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Single use: set atomically when a job is enqueued under this approval.
+    consumed_by_job_id: Mapped[str | None] = mapped_column(String(36))
     approved_by: Mapped[str] = mapped_column(String(120), nullable=False)
     approved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
