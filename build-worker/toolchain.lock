@@ -1,7 +1,9 @@
-# Versions expected in the privately provisioned, digest-pinned Android toolchain base image.
-# SDK terms and packages must be provisioned by an administrator outside this repository.
-jdk_major=17
-android_platform=35
-build_tools=35.0.0
-bundletool=1.17.2
+# Versions expected in the digest-pinned Android toolchain base image
+# (built by .github/workflows/android-toolchain.yml from build-worker/toolchain/Dockerfile).
+# They match the first real application (TileBurst: compileSdk/targetSdk 36, Java 21) and
+# Google Play's API 36 target requirement for new apps and updates.
+jdk_major=21
+android_platform=36
+build_tools=36.0.0
+bundletool=1.18.3
 worker_uid=10001

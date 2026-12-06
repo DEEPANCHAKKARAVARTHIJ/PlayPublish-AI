@@ -1,0 +1,95 @@
+name: Android toolchain images
+# Builds the digest-pinned Android toolchain and validator base images from
+# build-worker/toolchain/Dockerfile and publishes them to this repository's GitHub
+# Container Registry. The developer accepted the Android SDK license for this provisioning.
+# The resulting @sha256 references are written to the job summary; they become the
+# ANDROID_TOOLCHAIN_IMAGE and ANDROID_VALIDATOR_BASE repository variables only after the
+# developer approves them.
+on:
+  workflow_dispatch:
+  push:
+    branches: ["phase-12-*"]
+    paths:
+      - build-worker/toolchain/**
+      - build-worker/toolchain.lock
+      - build-worker/Dockerfile
+      - build-worker/healthcheck.sh
+      - artifact-validator/Dockerfile
+      - .github/workflows/android-toolchain.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-toolchain-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      REGISTRY: ghcr.io
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Sign in to GitHub Container Registry
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: printf '%s' "$TOKEN" | docker login "$REGISTRY" -u "$ACTOR" --password-stdin
+      - name: Build toolchain and validator base images
+        run: |
+          owner=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          echo "TOOLCHAIN_REPO=$REGISTRY/$owner/playpublish-android-toolchain" >> "$GITHUB_ENV"
+          echo "VALIDATOR_REPO=$REGISTRY/$owner/playpublish-android-validator-base" >> "$GITHUB_ENV"
+          docker build --target toolchain -t "toolchain:local" build-worker/toolchain
+          docker build --target validator-base -t "validator:local" build-worker/toolchain
+      - name: Verify the exact toolchain versions before publishing
+        run: |
+          . build-worker/toolchain.lock
+          for image in toolchain:local validator:local; do
+            docker run --rm --network=none "$image" sh -c "
+              java -version 2>&1 | head -1 | grep -q '\"$jdk_major' &&
+              test -d \$ANDROID_SDK_ROOT/platforms/android-$android_platform &&
+              test -x \$ANDROID_SDK_ROOT/build-tools/$build_tools/zipalign &&
+              test -x \$ANDROID_SDK_ROOT/build-tools/$build_tools/apksigner &&
+              bundletool version | grep -qF $bundletool"
+          done
+          docker run --rm --network=none validator:local sh -c \
+            "command -v python3 && command -v apkanalyzer && command -v jarsigner && command -v keytool"
+      - name: Publish and resolve immutable digests
+        run: |
+          tag="${GITHUB_SHA::12}"
+          docker tag toolchain:local "$TOOLCHAIN_REPO:$tag"
+          docker tag validator:local "$VALIDATOR_REPO:$tag"
+          docker push "$TOOLCHAIN_REPO:$tag"
+          docker push "$VALIDATOR_REPO:$tag"
+          toolchain=$(docker image inspect --format '{{join .RepoDigests "\n"}}' "$TOOLCHAIN_REPO:$tag" | grep -F "$TOOLCHAIN_REPO@sha256:" | head -1)
+          validator=$(docker image inspect --format '{{join .RepoDigests "\n"}}' "$VALIDATOR_REPO:$tag" | grep -F "$VALIDATOR_REPO@sha256:" | head -1)
+          [[ "$toolchain" =~ @sha256:[0-9a-f]{64}$ ]]
+          [[ "$validator" =~ @sha256:[0-9a-f]{64}$ ]]
+          echo "TOOLCHAIN_DIGEST_REF=$toolchain" >> "$GITHUB_ENV"
+          echo "VALIDATOR_DIGEST_REF=$validator" >> "$GITHUB_ENV"
+      - name: Build the worker and validator wrappers from the pinned digests and health-check
+        run: |
+          lock_hash=$(sha256sum build-worker/toolchain.lock | awk '{print $1}')
+          docker build --build-arg ANDROID_TOOLCHAIN_IMAGE="$TOOLCHAIN_DIGEST_REF" \
+            --build-arg TOOLCHAIN_LOCK_SHA256="$lock_hash" -t worker:check build-worker
+          docker run --rm --network=none --read-only --entrypoint=/opt/playpublish/healthcheck.sh worker:check
+          docker build --build-arg ANDROID_VALIDATOR_BASE="$VALIDATOR_DIGEST_REF" -t validator:check artifact-validator
+      - name: Record the references for developer approval
+        run: |
+          {
+            echo "## Android toolchain images (awaiting developer approval)"
+            echo
+            echo "| Repository variable | Value |"
+            echo "| --- | --- |"
+            echo "| \`ANDROID_TOOLCHAIN_IMAGE\` | \`$TOOLCHAIN_DIGEST_REF\` |"
+            echo "| \`ANDROID_VALIDATOR_BASE\` | \`$VALIDATOR_DIGEST_REF\` |"
+            echo
+            echo "Toolchain lock SHA-256: \`$(sha256sum build-worker/toolchain.lock | awk '{print $1}')\`"
+          } >> "$GITHUB_STEP_SUMMARY"
