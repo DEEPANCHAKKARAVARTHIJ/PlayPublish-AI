@@ -4,7 +4,8 @@ import {
   Activity, AppWindow, Boxes, CheckSquare, FileCheck2, GitBranch, Hammer, Image, LayoutDashboard,
   LogOut, Menu, MonitorSmartphone, Rocket, Settings as SettingsIcon, Store, X,
 } from 'lucide-react'
-import { API_BASE, errorMessage, getJson, makeApi } from './api'
+import { API_BASE, errorMessage, getJson, makeApi, readSession } from './api'
+import type { SessionInfo } from './api'
 import type { Api } from './api'
 import { SECTIONS, href, navigate, readStoredApplication, storeApplication, useRoute } from './router'
 import type { SectionId } from './router'
@@ -26,34 +27,36 @@ import Approvals from '../pages/Approvals'
 import ActivityPage from '../pages/Activity'
 import Settings from '../pages/Settings'
 
-const SESSION_KEY = 'playpublish-session'
 const ICONS: Record<string, typeof Activity> = {
   overview: LayoutDashboard, applications: AppWindow, workflows: GitBranch, builds: Hammer, listings: Store,
   assets: Image, compliance: FileCheck2, publishing: Rocket, 'play-console': MonitorSmartphone,
   approvals: CheckSquare, activity: Activity, settings: SettingsIcon,
 }
 
-function readSession(): string | null {
-  try { return window.sessionStorage.getItem(SESSION_KEY) } catch { return null }
-}
-
 export default function App() {
-  const [token, setToken] = useState<string | null>(readSession)
-  const signOut = useCallback(() => {
-    try { window.sessionStorage.removeItem(SESSION_KEY) } catch { /* storage unavailable */ }
-    setToken(null)
+  const [session, setSession] = useState<SessionInfo | null>(null)
+  const [checking, setChecking] = useState(true)
+  const [notice, setNotice] = useState('')
+  useEffect(() => {
+    let active = true
+    void readSession().then(value => { if (active) { setSession(value); setChecking(false) } })
+    return () => { active = false }
   }, [])
-  const api = useMemo(() => (token ? makeApi(token, signOut) : null), [token, signOut])
-  if (!token || !api) {
-    return <Login onSignedIn={value => {
-      try { window.sessionStorage.setItem(SESSION_KEY, value) } catch { /* in-memory session only */ }
-      setToken(value)
-    }} />
-  }
+  const expire = useCallback(() => { setSession(null); setNotice('Your session ended. Sign in again.') }, [])
+  const api = useMemo(() => (session ? makeApi(session.csrf_token, expire) : null), [session, expire])
+  const signOut = useCallback(async (everywhere = false) => {
+    if (api) {
+      try { await api(everywhere ? '/auth/logout-all' : '/auth/logout', { method: 'POST' }) } catch { /* cookie expires anyway */ }
+    }
+    setSession(null)
+    setNotice(everywhere ? 'Signed out of every session.' : '')
+  }, [api])
+  if (checking) return <main className="login"><p className="muted" role="status">Checking session…</p></main>
+  if (!session || !api) return <Login notice={notice} onSignedIn={value => { setNotice(''); setSession(value) }} />
   return <Shell api={api} onSignOut={signOut} />
 }
 
-function Login({ onSignedIn }: { onSignedIn: (token: string) => void }) {
+function Login({ onSignedIn, notice }: { onSignedIn: (session: SessionInfo) => void; notice: string }) {
   const [username, setUsername] = useState('developer')
   const [password, setPassword] = useState('')
   const [error, setError] = useState('')
@@ -64,11 +67,12 @@ function Login({ onSignedIn }: { onSignedIn: (token: string) => void }) {
     try {
       const response = await fetch(`${API_BASE}/auth/login`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password }),
+        credentials: 'include',
       })
       if (!response.ok) throw new Error(await errorMessage(response))
-      const result = await response.json()
+      const result = await response.json() as SessionInfo
       setPassword('')
-      onSignedIn(result.access_token)
+      onSignedIn(result)
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : 'Sign in failed')
     } finally {
@@ -83,6 +87,7 @@ function Login({ onSignedIn }: { onSignedIn: (token: string) => void }) {
         <p className="muted">Local publishing workspace. Credentials are checked by the backend only.</p>
         <label>Username<input autoComplete="username" value={username} onChange={event => setUsername(event.target.value)} /></label>
         <label>Password<input type="password" autoComplete="current-password" value={password} onChange={event => setPassword(event.target.value)} /></label>
+        {notice && !error && <p className="muted" role="status">{notice}</p>}
         {error && <p className="field-error" role="alert">{error}</p>}
         <button className="btn btn-primary" disabled={busy || !password}>{busy ? 'Signing in…' : 'Sign in'}</button>
       </form>
@@ -90,7 +95,7 @@ function Login({ onSignedIn }: { onSignedIn: (token: string) => void }) {
   )
 }
 
-function Shell({ api, onSignOut }: { api: Api; onSignOut: () => void }) {
+function Shell({ api, onSignOut }: { api: Api; onSignOut: (everywhere?: boolean) => Promise<void> }) {
   const route = useRoute()
   const [theme, setTheme] = useTheme()
   const [apps, setApps] = useState<AppSummary[]>([])
@@ -139,7 +144,8 @@ function Shell({ api, onSignOut }: { api: Api; onSignOut: () => void }) {
             })}
           </ul>
         </nav>
-        <button type="button" className="btn btn-ghost sign-out" onClick={onSignOut}><LogOut size={15} aria-hidden /> Sign out</button>
+        <button type="button" className="btn btn-ghost sign-out" onClick={() => { void onSignOut() }}><LogOut size={15} aria-hidden /> Sign out</button>
+        <button type="button" className="btn btn-ghost sign-out" onClick={() => { void onSignOut(true) }}>Sign out everywhere</button>
       </aside>
       <div className="main-column">
         <header className="topbar">

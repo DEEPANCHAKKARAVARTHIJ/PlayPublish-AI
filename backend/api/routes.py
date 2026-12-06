@@ -106,6 +106,8 @@ from backend.listings import (
 )
 from backend.orchestrator.mock_workflow import decide_approval, start_mock_workflow
 from backend.security.secrets import redact_secrets
+from backend.security.signing_secrets import SecretScope
+from backend.security.signing_secrets import diagnostics as signing_diagnostics
 from backend.settings import settings
 
 router = APIRouter()
@@ -1012,6 +1014,30 @@ def build_environment(_: str = Depends(current_user)) -> dict:
     return detect_environment()
 
 
+def _secret_scope(app: Application) -> SecretScope:
+    return SecretScope(app.id, app.package_name)
+
+
+def _signing_ready(app: Application, store_ref: str, key_ref: str) -> bool:
+    states = signing_diagnostics(store_ref, key_ref, _secret_scope(app))
+    return states["store_password"] == states["key_password"] == "available"
+
+
+def _require_signing_secrets(app: Application, store_ref: str, key_ref: str, code: int) -> None:
+    """Both references must be administrator-bound to this application and present."""
+    if _signing_ready(app, store_ref, key_ref):
+        return
+    states = signing_diagnostics(store_ref, key_ref, _secret_scope(app)).values()
+    if "not_bound" in states or "invalid_reference" in states:
+        detail = (
+            "Signing secret references must be bound to this application by the administrator "
+            "(SIGNING_SECRET_BINDINGS)"
+        )
+    else:
+        detail = "Referenced signing secrets must be configured on the backend"
+    raise HTTPException(status_code=code, detail=detail)
+
+
 def _signing_profile_json(profile: SigningProfile) -> dict:
     return {
         "id": profile.id,
@@ -1040,10 +1066,7 @@ def create_signing_profile(
     _: str = Depends(current_user),
 ) -> dict:
     app = _application(db, application_id)
-    if not os.getenv(payload.store_password_env) or not os.getenv(payload.key_password_env):
-        raise HTTPException(
-            status_code=422, detail="Referenced signing secrets must be configured on the backend"
-        )
+    _require_signing_secrets(app, payload.store_password_env, payload.key_password_env, 422)
     profile = SigningProfile(
         application_id=app.id,
         name=payload.name,
@@ -1139,7 +1162,11 @@ async def import_signing_keystore(
             os.fsync(stream.fileno())
         try:
             fingerprint = inspect_keystore(
-                temporary, profile.key_alias, profile.store_password_env, profile.key_password_env
+                temporary,
+                profile.key_alias,
+                profile.store_password_env,
+                profile.key_password_env,
+                _secret_scope(_application(db, profile.application_id)),
             )
         except RuntimeError as exc:
             raise HTTPException(
@@ -1238,7 +1265,11 @@ def generate_signing_keystore(
     linked = False
     try:
         fingerprint = generate_keystore(
-            path, profile.key_alias, profile.store_password_env, profile.key_password_env
+            path,
+            profile.key_alias,
+            profile.store_password_env,
+            profile.key_password_env,
+            _secret_scope(_application(db, profile.application_id)),
         )
         secure_signing_path(path)
         expected = profile.expected_upload_certificate_sha256
@@ -1352,6 +1383,34 @@ def list_signing_profiles(
     return [_signing_profile_json(profile) for profile in profiles]
 
 
+@router.get("/applications/{application_id}/signing-profiles/{profile_id}/credential-status")
+def signing_credential_status(
+    application_id: str,
+    profile_id: str,
+    db: Session = Depends(get_db),
+    _: str = Depends(current_user),
+) -> dict:
+    """Availability of the bound signing secrets; never their values or file locations."""
+    app = _application(db, application_id)
+    profile = db.scalar(
+        select(SigningProfile).where(
+            SigningProfile.id == profile_id, SigningProfile.application_id == app.id
+        )
+    )
+    if profile is None:
+        raise HTTPException(status_code=404, detail="Signing profile not found")
+    states = signing_diagnostics(
+        profile.store_password_env, profile.key_password_env, _secret_scope(app)
+    )
+    return {
+        **states,
+        "keystore_present": bool(profile.keystore_path)
+        and Path(profile.keystore_path).is_file()
+        and not Path(profile.keystore_path).is_symlink(),
+        "ready": states["store_password"] == states["key_password"] == "available",
+    }
+
+
 @router.post("/applications/{application_id}/builds", status_code=status.HTTP_202_ACCEPTED)
 def start_build(
     application_id: str,
@@ -1393,8 +1452,9 @@ def start_build(
             or not signing_profile.certificate_sha256
             or Path(signing_profile.keystore_path).is_symlink()
             or not Path(signing_profile.keystore_path).is_file()
-            or not os.getenv(signing_profile.store_password_env)
-            or not os.getenv(signing_profile.key_password_env)
+            or not _signing_ready(
+                app, signing_profile.store_password_env, signing_profile.key_password_env
+            )
         ):
             raise HTTPException(
                 status_code=409,

@@ -4,15 +4,32 @@ export type Api = (path: string, init?: RequestInit) => Promise<Response>
 
 export const API_BASE: string = import.meta.env.VITE_API_URL ?? 'http://localhost:8000/api/v1'
 
-/** Authenticated fetch bound to the session token. The token never leaves this module's header. */
-export function makeApi(token: string, onUnauthorized: () => void): Api {
+const UNSAFE = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+
+/**
+ * Authenticated fetch. The session lives in an HttpOnly cookie that scripts cannot read;
+ * state-changing requests also carry the per-session CSRF token, held only in memory.
+ */
+export function makeApi(csrfToken: string, onUnauthorized: () => void): Api {
   return async (path, init = {}) => {
-    const response = await fetch(`${API_BASE}${path}`, {
-      ...init,
-      headers: { ...(init.headers ?? {}), Authorization: `Bearer ${token}` },
-    })
+    const method = (init.method ?? 'GET').toUpperCase()
+    const headers: Record<string, string> = { ...((init.headers as Record<string, string>) ?? {}) }
+    if (UNSAFE.has(method)) headers['X-CSRF-Token'] = csrfToken
+    const response = await fetch(`${API_BASE}${path}`, { ...init, method, headers, credentials: 'include' })
     if (response.status === 401) onUnauthorized()
     return response
+  }
+}
+
+export type SessionInfo = { username: string; csrf_token: string; idle_expires_at: string; absolute_expires_at: string }
+
+/** Restores an existing cookie session after a reload; null when signed out. */
+export async function readSession(): Promise<SessionInfo | null> {
+  try {
+    const response = await fetch(`${API_BASE}/auth/session`, { credentials: 'include' })
+    return response.ok ? (await response.json()) as SessionInfo : null
+  } catch {
+    return null
   }
 }
 

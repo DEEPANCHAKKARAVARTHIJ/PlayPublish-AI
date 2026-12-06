@@ -49,14 +49,20 @@ describe('theme persistence', () => {
 })
 
 describe('API client, errors and secret protection', () => {
-  it('sends the session token only as a header, never in the URL', async () => {
-    const { calls, fetchMock } = mockFetch({ '/overview': { ok: true } })
+  it('relies on the HttpOnly cookie and sends the CSRF token only on state-changing requests', async () => {
+    const { calls, fetchMock } = mockFetch({ '/overview': { ok: true }, '/applications': { id: 'x' } })
     const unauthorized = vi.fn()
-    await makeApi('session-token-123', unauthorized)('/overview')
+    const api = makeApi('csrf-token-123', unauthorized)
+    await api('/overview')
+    await api('/applications', { method: 'POST', body: '{}' })
     expect(calls[0].path).toBe('/overview')
-    const [url, init] = fetchMock.mock.calls[0]
-    expect(String(url)).not.toContain('session-token-123')
-    expect((init?.headers as Record<string, string>).Authorization).toBe('Bearer session-token-123')
+    const [url, getInit] = fetchMock.mock.calls[0]
+    expect(String(url)).not.toContain('csrf-token-123')
+    expect(getInit?.credentials).toBe('include')
+    expect((getInit?.headers as Record<string, string>).Authorization).toBeUndefined()
+    expect((getInit?.headers as Record<string, string>)['X-CSRF-Token']).toBeUndefined()
+    const postInit = fetchMock.mock.calls[1][1]
+    expect((postInit?.headers as Record<string, string>)['X-CSRF-Token']).toBe('csrf-token-123')
     expect(unauthorized).not.toHaveBeenCalled()
   })
 

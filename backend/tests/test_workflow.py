@@ -1,4 +1,5 @@
 import hashlib
+import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 
@@ -33,7 +34,7 @@ def client(tmp_path):
 @pytest.fixture
 def headers(client):
     result = client.post(
-        "/api/v1/auth/login",
+        "/api/v1/auth/token",
         json={"username": "developer", "password": "test-only-password"},
     )
     assert result.status_code == 200
@@ -53,9 +54,21 @@ def create_app_record(client, headers, repository_url="https://github.com/exampl
 def test_signing_profile_requires_explicit_approvals_and_never_returns_secret_values(
     client, headers, monkeypatch
 ):
-    monkeypatch.setenv("TEST_STORE_PASS", "not-returned-store-secret")
-    monkeypatch.setenv("TEST_KEY_PASS", "not-returned-key-secret")
+    from backend.settings import settings
+
+    monkeypatch.setenv("PLAYPUBLISH_SIGNING_TEST_STORE", "not-returned-store-secret")
+    monkeypatch.setenv("PLAYPUBLISH_SIGNING_TEST_KEY", "not-returned-key-secret")
     app_record = create_app_record(client, headers)
+    monkeypatch.setattr(
+        settings,
+        "signing_secret_bindings",
+        json.dumps(
+            {
+                "PLAYPUBLISH_SIGNING_TEST_STORE": [app_record["id"]],
+                "PLAYPUBLISH_SIGNING_TEST_KEY": [app_record["id"]],
+            }
+        ),
+    )
     base = f"/api/v1/applications/{app_record['id']}/signing-profiles"
     created = client.post(
         base,
@@ -63,15 +76,15 @@ def test_signing_profile_requires_explicit_approvals_and_never_returns_secret_va
         json={
             "name": "Test upload key",
             "key_alias": "upload",
-            "store_password_env": "TEST_STORE_PASS",
-            "key_password_env": "TEST_KEY_PASS",
+            "store_password_env": "PLAYPUBLISH_SIGNING_TEST_STORE",
+            "key_password_env": "PLAYPUBLISH_SIGNING_TEST_KEY",
             "test_only": True,
         },
     )
     assert created.status_code == 201, created.text
     profile = created.json()
     assert profile["keystore_configured"] is False
-    assert "TEST_STORE_PASS" not in created.text
+    assert "PLAYPUBLISH_SIGNING_TEST_STORE" not in created.text
     assert "not-returned" not in created.text
     approval = client.post(
         f"{base}/{profile['id']}/approve-key-generation",
@@ -83,7 +96,7 @@ def test_signing_profile_requires_explicit_approvals_and_never_returns_secret_va
     assert approval.json()["production_approved"] is False
     monkeypatch.setattr(
         "backend.api.routes.generate_keystore",
-        lambda path, alias, store_ref, key_ref: path.write_bytes(b"test key material") and "a" * 64,
+        lambda path, alias, store_ref, key_ref, scope: path.write_bytes(b"test key material") and "a" * 64,
     )
     generated = client.post(f"{base}/{profile['id']}/generate", headers=headers)
     assert generated.status_code == 200, generated.text
@@ -169,21 +182,24 @@ def test_api_requires_login_and_login_issues_a_valid_bearer_token(client, header
     assert client.get("/api/v1/applications", headers=headers).status_code == 200
     assert client.get("/api/v1/health").status_code == 200
     invalid_login = client.post(
-        "/api/v1/auth/login", json={"username": "developer", "password": "wrong"}
+        "/api/v1/auth/token", json={"username": "developer", "password": "wrong"}
     )
     assert invalid_login.status_code == 401
 
 
 def test_login_rate_limit_applies_after_repeated_failures(client):
-    for _ in range(8):
+    from backend.settings import settings
+
+    for _ in range(settings.login_client_limit):
         response = client.post(
-            "/api/v1/auth/login", json={"username": "limited-user", "password": "wrong"}
+            "/api/v1/auth/token", json={"username": "limited-user", "password": "wrong"}
         )
         assert response.status_code == 401
     blocked = client.post(
-        "/api/v1/auth/login", json={"username": "limited-user", "password": "wrong"}
+        "/api/v1/auth/token", json={"username": "limited-user", "password": "wrong"}
     )
     assert blocked.status_code == 429
+    assert int(blocked.headers["Retry-After"]) > 0
 
 
 def test_mock_workflow_persists_ordered_steps_and_auth_derived_approval_identity(client, headers):

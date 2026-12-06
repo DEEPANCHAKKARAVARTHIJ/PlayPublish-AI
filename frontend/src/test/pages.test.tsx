@@ -40,12 +40,14 @@ function context(overrides: Partial<PageContext> = {}): PageContext {
   }
 }
 
-beforeEach(() => { window.sessionStorage.setItem('playpublish-session', 'test-token'); window.location.hash = '#/overview' })
+const session = { username: 'developer', kind: 'browser', csrf_token: 'csrf-123', idle_expires_at: '2026-12-06T12:00:00Z', absolute_expires_at: '2026-12-06T20:00:00Z' }
+
+beforeEach(() => { window.location.hash = '#/overview' })
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); window.sessionStorage.clear(); window.localStorage.clear() })
 
 describe('navigation and application selection', () => {
   it('shows real overview data, navigates between workspaces and keeps application context', async () => {
-    mockFetch({ '/applications/summaries': [realApp, simulatedApp], '/overview': overview, '/applications/app-sim/orchestration/runs': [] })
+    mockFetch({ '/auth/session': session, '/applications/summaries': [realApp, simulatedApp], '/overview': overview, '/applications/app-sim/orchestration/runs': [] })
     render(<App />)
     expect(await screen.findByText('Artifacts awaiting validation')).toBeInTheDocument()
     expect(screen.getByRole('link', { name: /Pending approvals/ })).toHaveAttribute('href', '#/approvals')
@@ -61,9 +63,36 @@ describe('navigation and application selection', () => {
   })
 
   it('signs out when the session expires', async () => {
-    mockFetch({ '/applications/summaries': new Response('{}', { status: 401 }), '/overview': overview })
+    mockFetch({ '/auth/session': session, '/applications/summaries': new Response('{}', { status: 401 }), '/overview': overview })
     render(<App />)
     expect(await screen.findByRole('form', { name: 'Sign in' })).toBeInTheDocument()
+    expect(screen.getByText('Your session ended. Sign in again.')).toBeInTheDocument()
+  })
+
+  it('uses the HttpOnly cookie session: credentials included, CSRF on writes, nothing in web storage', async () => {
+    const { calls } = mockFetch({ '/auth/session': session, '/applications/summaries': [realApp], '/overview': overview, '/auth/logout': new Response(null, { status: 204 }) })
+    render(<App />)
+    expect(await screen.findByText('Artifacts awaiting validation')).toBeInTheDocument()
+    const summaries = calls.find(call => call.path === '/applications/summaries')
+    expect(summaries?.init?.credentials).toBe('include')
+    expect((summaries?.init?.headers as Record<string, string>)['X-CSRF-Token']).toBeUndefined()
+    expect((summaries?.init?.headers as Record<string, string>).Authorization).toBeUndefined()
+    fireEvent.click(screen.getByRole('button', { name: 'Sign out' }))
+    expect(await screen.findByRole('form', { name: 'Sign in' })).toBeInTheDocument()
+    const logout = calls.find(call => call.path === '/auth/logout')
+    expect(logout?.init?.method).toBe('POST')
+    expect((logout?.init?.headers as Record<string, string>)['X-CSRF-Token']).toBe('csrf-123')
+    expect(window.sessionStorage.length).toBe(0)
+    expect(JSON.stringify({ ...window.localStorage })).not.toContain('csrf-123')
+  })
+
+  it('shows the sign-in form when no session cookie exists and signs in with credentials included', async () => {
+    const { calls } = mockFetch({ '/auth/session': new Response('{}', { status: 401 }), '/auth/login': session, '/applications/summaries': [], '/overview': overview })
+    render(<App />)
+    fireEvent.change(await screen.findByLabelText('Password'), { target: { value: 'correct-password' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }))
+    expect(await screen.findByText('Artifacts awaiting validation')).toBeInTheDocument()
+    expect(calls.find(call => call.path === '/auth/login')?.init?.credentials).toBe('include')
   })
 })
 

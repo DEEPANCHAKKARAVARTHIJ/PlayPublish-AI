@@ -128,13 +128,24 @@ def test_invalid_apk_and_aab_are_rejected(tmp_path: Path) -> None:
 def test_signing_secret_references_are_backend_only_and_validated(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("STORE_SECRET_REF", "store-password-value")
-    monkeypatch.setenv("KEY_SECRET_REF", "key-password-value")
-    env = signing_environment("STORE_SECRET_REF", "KEY_SECRET_REF")
-    assert env["STORE_SECRET_REF"] == "store-password-value"
-    assert env["KEY_SECRET_REF"] == "key-password-value"
+    from backend.security.signing_secrets import SecretScope
+    from backend.settings import settings
+
+    store, key = "PLAYPUBLISH_SIGNING_APP_STORE", "PLAYPUBLISH_SIGNING_APP_KEY"
+    monkeypatch.setenv(store, "store-password-value")
+    monkeypatch.setenv(key, "key-password-value")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-unrelated")
+    monkeypatch.setattr(
+        settings, "signing_secret_bindings", f'{{"{store}": ["app-1"], "{key}": ["app-1"]}}'
+    )
+    env = signing_environment(store, key, SecretScope("app-1"))
+    assert env[store] == "store-password-value"
+    assert env[key] == "key-password-value"
+    assert "OPENAI_API_KEY" not in env
     with pytest.raises(BuildEngineError):
-        signing_environment("store-password-value", "KEY_SECRET_REF")
+        signing_environment("store-password-value", key, SecretScope("app-1"))
+    with pytest.raises(BuildEngineError, match="not bound"):
+        signing_environment(store, key, SecretScope("app-2"))
 
 
 def test_quota_is_serialized_across_concurrent_artifact_writes(tmp_path: Path) -> None:

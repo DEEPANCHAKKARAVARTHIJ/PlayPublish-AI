@@ -15,6 +15,43 @@ class Settings(BaseSettings):
     auth_username: str | None = Field(default=None, validation_alias="APP_USERNAME")
     auth_password: SecretStr | None = Field(default=None, validation_alias="APP_PASSWORD")
     auth_secret: SecretStr | None = Field(default=None, validation_alias="APP_AUTH_SECRET")
+    session_idle_minutes: int = Field(
+        default=30, ge=5, le=1440, validation_alias="SESSION_IDLE_MINUTES"
+    )
+    session_absolute_hours: int = Field(
+        default=12, ge=1, le=168, validation_alias="SESSION_ABSOLUTE_HOURS"
+    )
+    # auto: Secure cookies whenever the request arrived over HTTPS (directly or via a
+    # trusted proxy). Set true for every non-loopback deployment.
+    session_cookie_secure: str = Field(
+        default="auto", pattern="^(auto|true|false)$", validation_alias="SESSION_COOKIE_SECURE"
+    )
+    api_token_auth_enabled: bool = Field(default=True, validation_alias="API_TOKEN_AUTH_ENABLED")
+    login_client_limit: int = Field(
+        default=10, ge=3, le=1000, validation_alias="LOGIN_CLIENT_LIMIT"
+    )
+    login_client_window_seconds: int = Field(
+        default=300, ge=30, le=86400, validation_alias="LOGIN_CLIENT_WINDOW_SECONDS"
+    )
+    login_account_limit: int = Field(
+        default=50, ge=5, le=10000, validation_alias="LOGIN_ACCOUNT_LIMIT"
+    )
+    login_account_window_seconds: int = Field(
+        default=900, ge=60, le=86400, validation_alias="LOGIN_ACCOUNT_WINDOW_SECONDS"
+    )
+    # Comma-separated proxy addresses or CIDR ranges whose X-Forwarded-For/Proto headers
+    # are trusted. Empty (default): forwarded headers are ignored.
+    trusted_proxies: str = Field(default="", max_length=2000, validation_alias="TRUSTED_PROXIES")
+    # Host header allowlist. Defaults cover the loopback deployment only.
+    allowed_hosts: str = Field(
+        default="localhost,127.0.0.1,::1,api,testserver",
+        max_length=2000,
+        validation_alias="ALLOWED_HOSTS",
+    )
+    max_request_body_mb: int = Field(
+        default=1100, ge=1, le=8192, validation_alias="MAX_REQUEST_BODY_MB"
+    )
+    expose_api_docs: bool = Field(default=False, validation_alias="EXPOSE_API_DOCS")
     github_token: SecretStr | None = Field(default=None, validation_alias="GITHUB_TOKEN")
     ai_mode: str = Field(default="mock", pattern="^(mock|openai)$", validation_alias="AI_MODE")
     openai_api_key: SecretStr | None = Field(default=None, validation_alias="OPENAI_API_KEY")
@@ -78,6 +115,10 @@ class Settings(BaseSettings):
     )
     artifact_retention_days: int = Field(
         default=90, gt=0, le=3650, validation_alias="ARTIFACT_RETENTION_DAYS"
+    )
+    # JSON object binding PLAYPUBLISH_SIGNING_* references to application IDs or package names.
+    signing_secret_bindings: str = Field(
+        default="{}", max_length=20000, validation_alias="SIGNING_SECRET_BINDINGS"
     )
     signing_profile_dir: str = Field(
         default="artifacts/signing-profiles", validation_alias="SIGNING_PROFILE_DIR"
@@ -215,7 +256,15 @@ class Settings(BaseSettings):
 
     @property
     def allowed_origins(self) -> list[str]:
-        return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+        return [
+            origin.strip().rstrip("/")
+            for origin in self.cors_origins.split(",")
+            if origin.strip() and origin.strip() != "*"
+        ]
+
+    @property
+    def allowed_host_list(self) -> list[str]:
+        return [host.strip() for host in self.allowed_hosts.split(",") if host.strip()]
 
 
 settings = Settings()

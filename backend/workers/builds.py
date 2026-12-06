@@ -13,6 +13,7 @@ from backend.builds.environment import detect_environment
 from backend.builds.source import BuildSourceError, acquire_repository
 from backend.database.models import (
     AnalysisReport,
+    Application,
     BuildArtifact,
     BuildJob,
     RepositoryConnection,
@@ -228,7 +229,10 @@ def process_queued_build(
                 profile = db.get(SigningProfile, job.signing_profile_id)
                 if not profile or profile.application_id != job.application_id:
                     raise BuildEngineError("signing", "Selected signing profile is unavailable.")
+                application = db.get(Application, job.application_id)
                 captured["signing_profile"] = {
+                    "application_id": profile.application_id,
+                    "package_name": application.package_name if application else None,
                     "keystore_path": profile.keystore_path,
                     "keystore_root": str(Path(settings.signing_profile_dir).expanduser()),
                     "key_alias": profile.key_alias,

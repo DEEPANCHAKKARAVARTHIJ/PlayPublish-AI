@@ -101,11 +101,6 @@ class LoginRequest(BaseModel):
     password: SecretStr = Field(min_length=1, max_length=1024)
 
 
-class TokenRead(BaseModel):
-    access_token: str
-    token_type: str = "bearer"
-
-
 class AnalysisStart(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -131,8 +126,9 @@ class SigningProfileCreate(BaseModel):
 
     name: str = Field(min_length=1, max_length=120)
     key_alias: str = Field(min_length=1, max_length=255, pattern=r"^[A-Za-z0-9_.-]+$")
-    store_password_env: str = Field(pattern=r"^[A-Z][A-Z0-9_]{1,127}$")
-    key_password_env: str = Field(pattern=r"^[A-Z][A-Z0-9_]{1,127}$")
+    # Opaque references in the administrator-controlled signing namespace only.
+    store_password_env: str = Field(pattern=r"^PLAYPUBLISH_SIGNING_[A-Z0-9][A-Z0-9_]{0,99}$")
+    key_password_env: str = Field(pattern=r"^PLAYPUBLISH_SIGNING_[A-Z0-9][A-Z0-9_]{0,99}$")
     test_only: bool = True
     expected_upload_certificate_sha256: str | None = Field(
         default=None, pattern=r"^(?:[0-9A-Fa-f]{2}:?){32}$"
@@ -153,7 +149,9 @@ class ExpectedCertificate(BaseModel):
 
 class ListingGenerate(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    locale: str = Field(default="en-US", pattern=r"^(en-US|en-GB|hi-IN|ta-IN|es-ES|fr-FR)$", max_length=16)
+    locale: str = Field(
+        default="en-US", pattern=r"^(en-US|en-GB|hi-IN|ta-IN|es-ES|fr-FR)$", max_length=16
+    )
 
 
 class GameFact(BaseModel):

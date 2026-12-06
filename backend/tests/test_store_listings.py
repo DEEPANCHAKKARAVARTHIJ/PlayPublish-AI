@@ -46,7 +46,7 @@ def client(tmp_path):
 
 @pytest.fixture
 def headers(client):
-    login = client.post("/api/v1/auth/login", json={"username": "developer", "password": "test-only-password"})
+    login = client.post("/api/v1/auth/token", json={"username": "developer", "password": "test-only-password"})
     return {"Authorization": f"Bearer {login.json()['access_token']}"}
 
 
@@ -614,7 +614,7 @@ def test_listing_and_usage_records_survive_application_restart(tmp_path):
         "start_build_worker": False,
     }
     with TestClient(create_app(**config)) as first:
-        login = first.post("/api/v1/auth/login", json={"username": "developer", "password": "test-only-password"})
+        login = first.post("/api/v1/auth/token", json={"username": "developer", "password": "test-only-password"})
         headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
         app = _application(first, headers)
         base = f"/api/v1/applications/{app['id']}/store-listing"
@@ -626,7 +626,7 @@ def test_listing_and_usage_records_survive_application_restart(tmp_path):
         assert generated.status_code == 201
         version_id = generated.json()["version"]["id"]
     with TestClient(create_app(**config)) as second:
-        login = second.post("/api/v1/auth/login", json={"username": "developer", "password": "test-only-password"})
+        login = second.post("/api/v1/auth/token", json={"username": "developer", "password": "test-only-password"})
         headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
         history = second.get(f"/api/v1/applications/{app['id']}/store-listing", headers=headers)
         assert history.status_code == 200

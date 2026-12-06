@@ -107,7 +107,7 @@ def live_console(tmp_path, monkeypatch):
     runtime = FixtureRuntime()
     with TestClient(app) as client:
         login = client.post(
-            "/api/v1/auth/login", json={"username": "developer", "password": "test-only-password"}
+            "/api/v1/auth/token", json={"username": "developer", "password": "test-only-password"}
         )
         headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
         application = client.post(

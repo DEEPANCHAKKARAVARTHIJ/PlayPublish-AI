@@ -22,7 +22,7 @@ def test_postgres_migration_and_application_records_are_persistent():
     )
     with TestClient(app) as client:
         token = client.post(
-            "/api/v1/auth/login",
+            "/api/v1/auth/token",
             json={"username": "developer", "password": "postgres-test-password"},
         ).json()["access_token"]
         headers = {"Authorization": f"Bearer {token}"}

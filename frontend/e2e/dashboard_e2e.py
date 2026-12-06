@@ -43,6 +43,12 @@ def wait_port(port: int, timeout: float = 120) -> None:
     raise RuntimeError(f"port {port} did not open")
 
 
+def api_token() -> str:
+    response = httpx.post(f"{API}/auth/token", json={"username": "developer", "password": PASSWORD})
+    response.raise_for_status()
+    return response.json()["access_token"]
+
+
 def complete_compliance(token: str, app_id: str, report_id: str) -> None:
     """Record developer answers through the same API the Compliance workspace uses."""
     sys.path.insert(0, str(REPO))
@@ -148,7 +154,11 @@ def journey(page: Page, out: Path) -> None:
     shot(page, out, "desktop-07-assets")
 
     print("7. Developer confirms compliance (fixture-hosted policy), then approves")
-    token = page.evaluate("() => sessionStorage.getItem('playpublish-session')")
+    # The browser session is an HttpOnly cookie: scripts cannot read it and nothing is in storage.
+    storage = page.evaluate("() => [document.cookie, JSON.stringify(sessionStorage), JSON.stringify(localStorage)]")
+    assert "pp_session" not in storage[0] and "pps_" not in "".join(storage), storage
+    # Compliance answers are recorded by a separate non-browser API client (bearer token).
+    token = api_token()
     reports = httpx.get(f"{API}/applications/{app_id}/compliance", headers={"Authorization": f"Bearer {token}"}).json()
     complete_compliance(token, app_id, reports[0]["id"])
     page.get_by_role("navigation").get_by_role("link", name="Compliance").click()
@@ -226,7 +236,9 @@ def journey(page: Page, out: Path) -> None:
     unexpected = [item for item in errors if "favicon" not in item]
     assert not unexpected, f"browser errors: {unexpected}"
     # A missing Google Play connection is reported as 404 by design; anything else is a defect.
-    unexpected_http = [item for item in failed_responses if not item.endswith("/google-play/connection")]
+    # The first visit checks for an existing cookie session, which is 401 when signed out.
+    expected = ("/google-play/connection", "401 GET /auth/session")
+    unexpected_http = [item for item in failed_responses if not item.endswith(expected)]
     assert not unexpected_http, f"unexpected HTTP errors: {unexpected_http}"
 
 
