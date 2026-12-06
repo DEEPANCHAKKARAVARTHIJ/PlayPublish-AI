@@ -205,7 +205,8 @@ def process_queued_job(factory: sessionmaker, worker_id: str | None = None) -> b
             db.rollback()
             return False
         db.commit()
-        claimed = db.get(PublishingJob, job_id)
+        # Reload: the claim UPDATE bypassed the identity map.
+        claimed = db.get(PublishingJob, job_id, populate_existing=True)
         generation = claimed.lease_generation
 
     beat = _heartbeat(factory, job_id, worker_id, generation)
