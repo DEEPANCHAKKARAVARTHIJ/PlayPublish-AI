@@ -533,7 +533,7 @@ def test_postgres_concurrent_step_claims_execute_each_attempt_once():
     Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
     with factory() as db:
-        application = Application(name="PG Orchestration", repository_url="https://github.com/example/pg")
+        application = Application(name="PG Orchestration", repository_url="https://github.com/example/pg", simulated=True)
         db.add(application)
         db.commit()
         run, _ = OrchestrationEngine(factory).create_run(
