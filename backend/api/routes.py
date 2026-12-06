@@ -105,6 +105,7 @@ from backend.listings import (
     validate_listing,
 )
 from backend.orchestrator.mock_workflow import decide_approval, start_mock_workflow
+from backend.package_identity import application_package
 from backend.security.secrets import redact_secrets
 from backend.security.signing_secrets import SecretScope
 from backend.security.signing_secrets import diagnostics as signing_diagnostics
@@ -465,7 +466,7 @@ def run_screenshot_capture(application_id: str, payload: dict,
     expected_package = artifact.validation.get("application_id")
     if (not isinstance(expected_package, str)
             or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+", expected_package)
-            or (app.package_name and app.package_name != expected_package)):
+            or application_package(db, app) not in (None, expected_package)):
         raise HTTPException(status_code=409, detail="APK package identity is unknown or does not match the application")
     serial = payload.get("device_serial")
     readiness = detect_adb_devices()
@@ -952,7 +953,7 @@ def retry_analysis(
     db: Session = Depends(get_db),
     _: str = Depends(current_user),
 ) -> dict:
-    app = _application(db, application_id)
+    app = _real_application(db, application_id)
     previous = db.scalar(
         select(AnalysisJob).where(AnalysisJob.id == job_id, AnalysisJob.application_id == app.id)
     )
@@ -1677,6 +1678,7 @@ def retry_build(
     db: Session = Depends(get_db),
     _: str = Depends(current_user),
 ) -> dict:
+    _real_application(db, application_id)
     previous = db.scalar(
         select(BuildJob).where(BuildJob.application_id == application_id, BuildJob.id == job_id)
     )

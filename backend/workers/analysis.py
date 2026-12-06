@@ -46,6 +46,12 @@ def persist_analysis_report(db, job: AnalysisJob, report: dict) -> AnalysisRepor
     )
     db.add(record)
     db.flush()
+    from backend.database.models import Application
+    from backend.package_identity import record_package_identity
+
+    application = db.get(Application, job.application_id)
+    if application is not None:
+        record_package_identity(db, application, report)
     for finding in report.get("findings", []):
         db.add(EvidenceRecord(report_id=record.id, **finding))
     for dependency in report.get("dependencies", []):

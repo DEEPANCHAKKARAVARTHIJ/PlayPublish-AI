@@ -156,7 +156,15 @@ def verified_path(root: Path, relative_path: str, expected_sha256: str) -> Path:
 
 def safe_path(root: Path, relative_path: str) -> Path:
     relative = Path(relative_path)
-    if relative.is_absolute() or any(part in {"", ".", ".."} for part in relative.parts):
+    # Check the raw segments too: Path() silently drops "." and empty segments, so "" or
+    # "." would otherwise resolve to the storage root itself.
+    raw_segments = str(relative_path).replace("\\", "/").split("/")
+    if (
+        relative.is_absolute()
+        or not relative.parts
+        or any(part in {"", ".", ".."} for part in raw_segments)
+        or any(part in {"", ".", ".."} for part in relative.parts)
+    ):
         raise BuildEngineError("artifact_storage", "Stored artifact path is invalid.")
     _reject_symlink_components(root)
     root = root.resolve()

@@ -51,6 +51,7 @@ from backend.database.models import (
     StoreListingVersion,
     utc_now,
 )
+from backend.package_identity import application_package, require_package
 from backend.package_leases import (
     MUTATING_BROWSER_ACTIONS,
     acquire_package_lease,
@@ -1937,11 +1938,13 @@ def create_console_session(
     profile = db.get(BrowserProfile, payload.profile_id)
     if not profile or profile.application_id != application_id:
         raise HTTPException(status_code=404, detail="Browser profile not found")
-    if app.package_name and app.package_name != payload.package_name:
+    if payload.mode == "live" and app.simulated:
         raise HTTPException(
             status_code=409,
-            detail="Selected package does not match the Android application workspace",
+            detail="Simulated applications are isolated from Google Play and Play Console",
         )
+    # An unknown package never matches: the package must come from verified analysis.
+    require_package(db, app, payload.package_name)
     if not payload.authorize_visible_browser:
         raise HTTPException(
             status_code=422,
@@ -2109,11 +2112,16 @@ def preview_browser_job(
 ) -> dict:
     app = _app(db, application_id)
     session = db.get(BrowserSession, payload.session_id)
+    if payload.mode == "live" and app.simulated:
+        raise HTTPException(
+            status_code=409,
+            detail="Simulated applications are isolated from Google Play and Play Console",
+        )
     if (
         not session
         or session.application_id != application_id
-        or session.package_name != app.package_name
-        and app.package_name
+        or not application_package(db, app)
+        or session.package_name != application_package(db, app)
     ):
         raise HTTPException(
             status_code=409, detail="Browser session does not match this application and package"

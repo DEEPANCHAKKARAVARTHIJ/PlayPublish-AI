@@ -16,9 +16,30 @@ from backend.database.models import (
     ReleaseManifest,
 )
 from backend.google_play import GooglePlayError
-from backend.publishing import LIVE_MUTATIONS, _release_package_lock, execute_publishing_operation
+from backend.publishing import (
+    LIVE_MUTATIONS,
+    _release_package_lock,
+    execute_publishing_operation,
+    request_was_sent,
+)
 
 LEASE_SECONDS = 45
+
+
+def _block_edit_after_unknown(db, job: PublishingJob) -> None:
+    """An uncertain mutation invalidates the edit's validation and blocks the package
+    until a developer reconciles it; nothing may build on top of it."""
+    edit_id = (job.operation_payload or {}).get("edit_session_id")
+    edit = db.get(PlayEditSession, edit_id) if edit_id else None
+    if edit is None:
+        edit = db.scalar(select(PlayEditSession).where(PlayEditSession.job_id == job.id))
+    if edit is not None:
+        edit.state = "blocked"
+        if hasattr(edit, "validated_fingerprint"):
+            edit.validated_fingerprint = None
+        _release_package_lock(db, edit.job_id, blocked=True)
+    else:
+        _release_package_lock(db, job.id, blocked=True)
 logger = logging.getLogger(__name__)
 
 
@@ -255,6 +276,8 @@ def process_queued_job(factory: sessionmaker, worker_id: str | None = None) -> b
                         connection.active_edit_job_id = None
                     if not persisted_edit:
                         _release_package_lock(db, job.id)
+                if job.state == "unknown":
+                    _block_edit_after_unknown(db, job)
                 job.worker_id, job.lease_expires_at = None, None
                 for attempt in db.scalars(
                     select(ExternalOperationAttempt).where(
@@ -277,13 +300,21 @@ def process_queued_job(factory: sessionmaker, worker_id: str | None = None) -> b
         with factory() as db:
             job = db.get(PublishingJob, job_id)
             if job and job.worker_id == worker_id and job.lease_generation == generation:
-                unknown = job.mode == "live" and job.operation in LIVE_MUTATIONS
+                # Unknown only if a request may actually have reached Google; failures of
+                # checks that run before sending are definite.
+                unknown = (
+                    job.mode == "live"
+                    and job.operation in LIVE_MUTATIONS
+                    and request_was_sent(job.id)
+                )
                 job.state, job.error_code = (
                     ("unknown", "internal_operation_outcome_unknown")
                     if unknown
                     else ("failed", "internal_operation_error")
                 )
                 job.progress = "Publishing operation failed; sensitive upstream detail was withheld"
+                if unknown:
+                    _block_edit_after_unknown(db, job)
                 if job.operation == "create_edit" and not unknown:
                     connection = db.scalar(
                         select(GooglePlayConnection).where(
@@ -307,7 +338,7 @@ def process_queued_job(factory: sessionmaker, worker_id: str | None = None) -> b
                         ExternalOperationAttempt.job_id == job.id
                     )
                 ):
-                    attempt.state, attempt.error_code = "failed", job.error_code
+                    attempt.state, attempt.error_code = job.state, job.error_code
                 edit_id = (job.operation_payload or {}).get("edit_session_id")
                 if edit_id:
                     db.execute(

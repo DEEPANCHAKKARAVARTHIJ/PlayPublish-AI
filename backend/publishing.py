@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -53,6 +54,7 @@ from backend.database.models import (
     TrackSnapshot,
 )
 from backend.google_play import GooglePlayApiClient, GooglePlayError, make_publisher
+from backend.package_identity import application_package
 from backend.package_leases import acquire_package_lease, current_lease
 from backend.security.secrets import contains_secret_material, redact_secrets
 from backend.settings import settings
@@ -1304,6 +1306,23 @@ def _connection_json(row: GooglePlayConnection) -> dict:
     }
 
 
+_REQUESTS_SENT: set[str] = set()
+_REQUESTS_SENT_LOCK = threading.Lock()
+
+
+def mark_request_sent(job_id: str) -> None:
+    with _REQUESTS_SENT_LOCK:
+        _REQUESTS_SENT.add(job_id)
+
+
+def request_was_sent(job_id: str) -> bool:
+    """Whether any Google request for this job passed the final guard (consumes the mark)."""
+    with _REQUESTS_SENT_LOCK:
+        sent = job_id in _REQUESTS_SENT
+        _REQUESTS_SENT.discard(job_id)
+    return sent
+
+
 def _publisher_with_live_guard(
     db: Session,
     connection: GooglePlayConnection,
@@ -1311,6 +1330,15 @@ def _publisher_with_live_guard(
     job: PublishingJob | None = None,
 ):
     def guard(client: GooglePlayApiClient) -> None:
+        try:
+            _guard_checks(client)
+        except HTTPException as exc:
+            # A failed pre-request check means nothing was sent: a definite failure.
+            raise GooglePlayError("pre_request_check_failed", str(exc.detail)) from exc
+        if job is not None:
+            mark_request_sent(job.id)
+
+    def _guard_checks(client: GooglePlayApiClient) -> None:
         db.expire(connection)
         db.refresh(connection)
         approved_until = _utc(connection.connection_approval_expires_at)
@@ -1430,15 +1458,20 @@ def configure_connection(
     user: str = Depends(current_user),
 ) -> dict:
     app = _application(db, application_id)
-    expected_package = app.package_name
-    if not expected_package:
+    if app.simulated and payload.mode != "mock":
+        raise HTTPException(
+            status_code=409,
+            detail="Simulated applications are isolated from Google Play and Play Console",
+        )
+    expected_package = application_package(db, app)
+    if expected_package is None and app.simulated:
         latest = db.scalar(
             select(AnalysisReport)
             .where(AnalysisReport.application_id == application_id)
             .order_by(AnalysisReport.created_at.desc())
         )
         expected_package = _listed_field(latest.summary, "application_id") if latest else None
-    if expected_package != payload.package_name:
+    if not expected_package or expected_package != payload.package_name:
         raise HTTPException(
             status_code=409, detail="Package name must match current Android analysis evidence"
         )
@@ -1536,6 +1569,11 @@ def approve_connection(
     user: str = Depends(current_user),
 ) -> dict:
     row = _connection(db, application_id)
+    if row.mode != "mock" and _application(db, application_id).simulated:
+        raise HTTPException(
+            status_code=409,
+            detail="Simulated applications are isolated from Google Play and Play Console",
+        )
     if payload.package_name != row.package_name or payload.authorize_connection_test is not True:
         raise HTTPException(
             status_code=422,
@@ -1579,6 +1617,11 @@ def test_connection(
     application_id: str, db: Session = Depends(get_db), _: str = Depends(current_user)
 ) -> dict:
     row = _connection(db, application_id)
+    if row.mode != "mock" and _application(db, application_id).simulated:
+        raise HTTPException(
+            status_code=409,
+            detail="Simulated applications are isolated from Google Play and Play Console",
+        )
     if row.active_edit_job_id:
         raise HTTPException(
             status_code=409,
@@ -2330,6 +2373,18 @@ def enqueue_operation(
                 status_code=409,
                 detail="Edit mode or authorized credential does not match the immutable release manifest",
             )
+        creator = db.get(PublishingJob, edit.job_id)
+        if creator is None or creator.manifest_id != manifest.id:
+            raise HTTPException(
+                status_code=409, detail="The edit was created for a different release manifest"
+            )
+        if payload.operation != "reconcile" and (
+            edit.state == "blocked" or _edit_has_other_uncertain_job(db, edit, parent)
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="An earlier operation on this edit has an unknown outcome; reconcile it first",
+            )
     identity = _approval_identity(db, manifest, parent.mode)
     if payload.operation in LIVE_MUTATIONS | {"validate_edit", "reconcile", "discover_tracks"}:
         _fresh_manifest(db, manifest, parent.mode)
@@ -2943,13 +2998,13 @@ def manual_reconcile_publishing(
                 if payload.observed_status == "release_present"
                 else "manually_reconciled_no_change"
             )
-            connection = db.scalar(
-                select(GooglePlayConnection).where(
-                    GooglePlayConnection.application_id == application_id
-                )
+        connection = db.scalar(
+            select(GooglePlayConnection).where(
+                GooglePlayConnection.application_id == application_id
             )
-            if connection and connection.active_edit_job_id == lock_owner_id:
-                connection.active_edit_job_id = None
+        )
+        if connection and connection.active_edit_job_id == lock_owner_id:
+            connection.active_edit_job_id = None
         _release_package_lock(db, lock_owner_id)
     else:
         # A mid-edit operation confirmed as not applied: the edit stays open and owned.
@@ -3073,6 +3128,7 @@ def execute_publishing_operation(db: Session, job: PublishingJob, manifest: Rele
             )
         publisher = _publisher_with_live_guard(db, connection, manifest, job)
     else:
+        # mock and dry_run both use the local simulated adapter; dry_run never sends.
         publisher = make_publisher("mock", manifest.package_name)
     if not publisher:
         job.state, job.progress = "failed", "No Publishing API adapter is configured"
