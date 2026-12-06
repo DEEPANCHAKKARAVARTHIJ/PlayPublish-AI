@@ -126,6 +126,21 @@ def _sdk_path() -> Path | None:
     return None
 
 
+def sdk_tool(name: str, subdirectory: str) -> str | None:
+    """An Android SDK tool from PATH, else from the detected SDK (ANDROID_SDK_ROOT,
+    ANDROID_HOME or the default install location). Detection only; nothing is installed."""
+    found = shutil.which(name)
+    if found:
+        return found
+    sdk = _sdk_path()
+    if sdk is None:
+        return None
+    for candidate in (sdk / subdirectory / f"{name}.exe", sdk / subdirectory / name):
+        if candidate.is_file() and not candidate.is_symlink():
+            return str(candidate)
+    return None
+
+
 def detect_environment(project_files: dict[str, str] | None = None) -> dict:
     """Detect only; never installs software, downloads packages, or accepts licenses."""
     java_output = _run_version(["java", "-version"])
