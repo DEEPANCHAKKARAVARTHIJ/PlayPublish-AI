@@ -17,7 +17,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend.api.auth import current_user
-from backend.builds.artifacts import belongs_to_build, verified_path
+from backend.builds.artifacts import belongs_to_build, sha256_file, verified_path
 from backend.compliance import _current_report_fingerprint
 from backend.creative_assets import verify_asset
 from backend.database.db import get_db
@@ -3294,7 +3294,8 @@ def execute_publishing_operation(db: Session, job: PublishingJob, manifest: Rele
             if (
                 not build
                 or not path.is_file()
-                or hashlib.sha256(path.read_bytes()).hexdigest() != manifest.artifact_sha256
+                # Streamed: an AAB can be several hundred MiB.
+                or sha256_file(path) != manifest.artifact_sha256
             ):
                 raise GooglePlayError(
                     "artifact_integrity", "Selected AAB failed an independent checksum check."

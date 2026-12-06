@@ -1,5 +1,4 @@
 import hashlib
-import io
 import json
 import os
 import re
@@ -682,7 +681,9 @@ def export_approved_assets(application_id: str, manifest_id: str = Query(min_len
         raise HTTPException(status_code=409, detail="One or more release-bound assets are missing or no longer approved")
     if len(assets) > 40 or sum(item.size_bytes for item in assets) > 100 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="Approved asset export exceeds bounded ZIP limits")
-    output = io.BytesIO()
+    # Spooled: small exports stay in memory, large ones spill to a temporary file, and the
+    # response streams in bounded chunks instead of copying the whole archive.
+    output = tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024)  # noqa: SIM115 - closed by the stream
     manifest = {"release_manifest_id": release.id, "release_fingerprint": release.fingerprint,
         "package_name": release.package_name, "commit_sha": release.commit_sha, "assets": []}
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
@@ -694,7 +695,16 @@ def export_approved_assets(application_id: str, manifest_id: str = Query(min_len
             archive.writestr(f"{asset.kind}/{asset.sha256}.png", data)
             manifest["assets"].append({"id": asset.id, "kind": asset.kind, "sha256": asset.sha256, "provenance": asset.provenance})
         archive.writestr("manifest.json", json.dumps(manifest, sort_keys=True, indent=2))
-    return StreamingResponse(iter([output.getvalue()]), media_type="application/zip",
+    output.seek(0)
+
+    def chunks():
+        try:
+            while block := output.read(1024 * 1024):
+                yield block
+        finally:
+            output.close()
+
+    return StreamingResponse(chunks(), media_type="application/zip",
         headers={"Content-Disposition": f"attachment; filename=playpublish-{application_id}-{release.id}-assets.zip"})
 
 

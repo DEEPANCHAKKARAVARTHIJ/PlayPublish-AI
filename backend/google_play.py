@@ -23,6 +23,14 @@ MUTATING_OPERATIONS = {
 }
 
 
+def _stream_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 class GooglePlayError(RuntimeError):
     def __init__(self, code: str, message: str, *, outcome_unknown: bool = False):
         super().__init__(message)
@@ -96,7 +104,7 @@ class MockGooglePlayClient:
         return [{"versionCode": 1, "simulated": True}]
 
     def upload_bundle(self, edit_id: str, path: Path) -> dict:
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        digest = _stream_sha256(path)
         return {"versionCode": 0, "sha256": digest, "simulated": True}
 
     def update_listing(self, edit_id: str, locale: str, fields: dict[str, str]) -> dict:
@@ -110,7 +118,7 @@ class MockGooglePlayClient:
             "id": "mock-image",
             "language": locale,
             "imageType": image_type,
-            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "sha256": _stream_sha256(path),
             "simulated": True,
         }
 
