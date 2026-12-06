@@ -16,7 +16,7 @@ Phase 9 merged into `main` through PR #14 at `56abdde` (main CI run 47540210121 
 - Local Python 3.13: backend 208 passed, 6 skipped (real Android build gate, Windows symlink privilege, four PostgreSQL-only tests); Ruff passed; Alembic head `20261205_0013`.
 - Frontend: Vitest 29 passed (7 files); TypeScript and production build passed.
 - Browser journey `frontend/e2e/dashboard_e2e.py` passed in operator-approved Chromium against the controlled fixture backend: sign-in, simulated application, wizard, workflow gates, listing approval, asset approval and ordering, compliance confirmation, approval inbox, completed dry run, publishing/builds/overview/activity/settings, light theme persistence and mobile navigation, with no browser errors and no unexpected HTTP errors. Nineteen real screenshots are in `docs/screenshots/phase10/`.
-- Pending: GitHub Actions on the Phase 10 pull request.
+- GitHub Actions run 47629275776 on `cefc33e` passed backend tests/Ruff/Docker builds, Actionlint, PostgreSQL migration plus lease and orchestration claim-race tests, frontend tests/build, Compose smoke and required checks; Android build acceptance was skipped (approved inputs absent). The previous run (47628834357) failed only the PostgreSQL claim-race test, which started a simulated run for a real application that Phase 10 now correctly refuses; the test was corrected and the PostgreSQL job now annotates failures.
 
 ## Phase 9 — Autonomous agent orchestration (merged through PR #14)
 

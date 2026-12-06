@@ -59,7 +59,7 @@ Sources: [Publishing API overview](https://developers.google.com/android-publish
 - [x] Unified dashboard with twelve sections, deep links, themes, responsive layout, keyboard navigation, loading/empty/error states and explicit approval boundaries over existing services.
 - [x] Overview, applications, Prepare Release wizard, workflow monitor, approval inbox, builds, listings, assets, compliance, publishing state machine, settings readiness and activity audit.
 - [x] Frontend unit/component tests and a browser journey against a controlled backend fixture; desktop and mobile screenshots of the actual dashboard.
-- [ ] GitHub Actions validation on the Phase 10 pull request.
+- [x] GitHub Actions run 47629275776 passed actionlint, backend/Ruff/Docker builds, PostgreSQL concurrency, frontend tests/build, Compose smoke and required checks; Android acceptance skipped.
 - [ ] Live acceptance: real Android build/signing, real gameplay capture, live OpenAI generation, real Google authentication and Play Console session, and live Google Play publishing remain unverified.
 
 ## Phase 9 acceptance targets
