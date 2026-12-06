@@ -49,7 +49,7 @@ describe('creative asset approval controls', () => {
     const { calls } = mockFetch({
       '/applications/app-real/assets': () => [asset('a', approved)],
       '/applications/app-real/assets/a/approve': () => { approved = true; return { id: 'a' } },
-      '/applications/app-real/assets/a/download': () => new Response(new Blob(['x']), { status: 200 }),
+      '/applications/app-real/assets/a/download': () => new Response('x', { status: 200 }),
       '/applications/app-real/assets/templates': { device_readiness: { devices: [], message: 'No devices' } },
       '/applications/app-real/screenshot-scenarios': [],
       '/applications/app-real/builds': [],

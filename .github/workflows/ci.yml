@@ -133,7 +133,7 @@ jobs:
       - name: Static security analysis (bandit, medium severity and above)
         run: '"$RUNNER_TEMP/scan/bin/bandit" -q -r backend artifact-validator -x backend/tests --severity-level medium --confidence-level medium'
       - name: Secret scanning (full history)
-        run: docker run --rm -v "$PWD:/repo:ro" "$GITLEAKS_IMAGE" git /repo --config /repo/.gitleaks.toml --redact --no-banner --exit-code 1
+        run: docker run --rm -v "$PWD:/repo:ro" "$GITLEAKS_IMAGE" git /repo --config /repo/.gitleaks.toml --redact --no-banner --verbose --exit-code 1
       - name: Build images for scanning
         run: |
           docker build -f backend/Dockerfile -t playpublish-api:scan .
