@@ -7,6 +7,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PYTHONPATH=/app
 WORKDIR /app
+# Apply published Debian security updates on top of the pinned base (the CI container scan
+# fails on any fixable HIGH/CRITICAL package). Bump the base digest when a newer image ships.
+RUN apt-get update     && apt-get upgrade -y --no-install-recommends     && rm -rf /var/lib/apt/lists/*
 # Every dependency is pinned with SHA-256 hashes; nothing unpinned is resolved at build time.
 COPY requirements/runtime.lock requirements/runtime.lock
 RUN pip install --require-hashes --no-deps -r requirements/runtime.lock
