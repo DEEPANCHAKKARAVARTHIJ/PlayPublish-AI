@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import tempfile
 import zipfile
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -2072,6 +2073,34 @@ def _generation_job_json(job: AIGenerationJob) -> dict:
             "created_at": job.created_at.isoformat()}
 
 
+# Set by the orchestrator for one paid generation: the exact authorized scope. The route
+# re-verifies it against the facts it is about to send, immediately before reserving budget
+# and calling the provider, so an edit after approval can never reach a paid call.
+PAID_GENERATION_SCOPE: ContextVar[dict | None] = ContextVar("paid_generation_scope", default=None)
+
+
+def listing_input_fingerprint(facts: dict, commit_sha: str | None) -> str:
+    return hashlib.sha256(
+        json.dumps({"facts": facts, "commit": commit_sha}, sort_keys=True).encode()
+    ).hexdigest()
+
+
+def _verify_paid_scope(facts: dict, commit_sha: str | None, model: str) -> None:
+    scope = PAID_GENERATION_SCOPE.get()
+    if scope is None:
+        return
+    if (
+        listing_input_fingerprint(facts, commit_sha) != scope["input_fingerprint"]
+        or commit_sha != scope["commit_sha"]
+        or model != scope["model"]
+        or float(settings.ai_max_generation_cost_usd) > float(scope["max_cost_usd"]) + 1e-9
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="Paid generation inputs, model or cost ceiling changed after authorization",
+        )
+
+
 def _generation_replay(db: Session, key: str, fingerprint: str) -> dict | None:
     try:
         existing_job = idempotent_job(db, key, fingerprint)
@@ -2230,6 +2259,7 @@ def generate_store_listing(
         return replay
     reservation = 0.0
     if mode == "openai":
+        _verify_paid_scope(facts, profile.source_commit_sha, model)
         if settings.openai_api_key is None:
             raise HTTPException(status_code=503, detail="OpenAI mode is selected but OPENAI_API_KEY is not configured")
         serialized_size = len(json.dumps({"locale": payload.locale, "confirmed_game_facts": facts}, ensure_ascii=False))

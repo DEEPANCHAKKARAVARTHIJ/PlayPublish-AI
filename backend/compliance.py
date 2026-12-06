@@ -714,6 +714,16 @@ Updates to this policy will be posted with a revised effective date. No unconfir
     return {"version": item.version_number, "markdown": policy, "hosting_readiness": "requires_developer_confirmation", "missing_fields": item.payload["missing_fields"]}
 
 
+def _redact_fact(value):
+    if isinstance(value, str):
+        return redact_secrets(value, limit=2000)
+    if isinstance(value, list):
+        return [_redact_fact(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _redact_fact(item) for key, item in value.items()}
+    return value
+
+
 @router.post("/applications/{application_id}/compliance/{report_id}/ai-recommendations")
 def prepare_ai_recommendations(application_id: str, report_id: str, db: Session = Depends(get_db),
                                user: str = Depends(current_user),
@@ -722,7 +732,8 @@ def prepare_ai_recommendations(application_id: str, report_id: str, db: Session 
     report = _owned_report(db, application_id, report_id)
     _ensure_report_editable(db, report)
     confirmed_rows = list(db.scalars(select(DeveloperConfirmation).where(DeveloperConfirmation.report_id == report.id)))
-    facts = {row.fact_key: row.value.get("value") for row in confirmed_rows
+    # Developer-entered values are redacted before they can reach a model prompt.
+    facts = {row.fact_key: _redact_fact(row.value.get("value")) for row in confirmed_rows
              if isinstance(row.value, dict) and "value" in row.value}
     if not facts:
         raise HTTPException(status_code=409, detail="Confirm relevant developer facts before requesting AI suggestions")

@@ -1096,7 +1096,7 @@ def revalidate_assets(ctx: StepContext) -> str | None:
 
 
 def generate_listing(ctx: StepContext) -> StepOutcome:
-    from backend.api.routes import generate_store_listing
+    from backend.api.routes import PAID_GENERATION_SCOPE, generate_store_listing
     from backend.api.schemas import ListingGenerate
 
     capability = agent("store_listing").capability(ctx.mode)
@@ -1163,12 +1163,31 @@ def generate_listing(ctx: StepContext) -> StepOutcome:
         # Bound to the exact commit: a retry replays the same paid generation, while a new
         # commit can never replay a listing generated for an older one.
         key = f"orch-{ctx.run.id[:12]}-{ctx.step.id[:12]}-{ctx.run.commit_sha[:16]}-{locale}"
+        token = None
+        if settings.ai_mode != "mock":
+            reservation = _cost_reservation(
+                ctx, locale, agent("store_listing").estimate(ctx.options)["per_operation_usd"],
+                input_fingerprint,
+            )
+            if reservation.state not in {"authorized", "settled"}:
+                return waiting_input("Paid AI generation authorization is no longer valid")
+            token = PAID_GENERATION_SCOPE.set(
+                {
+                    "input_fingerprint": reservation.input_fingerprint,
+                    "commit_sha": reservation.commit_sha,
+                    "model": reservation.model,
+                    "max_cost_usd": reservation.max_cost_usd or 0.0,
+                }
+            )
         try:
             result = generate_store_listing(
                 ctx.application.id, ListingGenerate(locale=locale), ctx.db, ctx.actor, idempotency_key=key
             )
         except HTTPException as exc:
             return from_http_error(exc, f"{locale} listing generation")
+        finally:
+            if token is not None:
+                PAID_GENERATION_SCOPE.reset(token)
         version = ctx.db.get(StoreListingVersion, result["version"]["id"])
         if version.source_commit_sha != ctx.run.commit_sha:
             return StepOutcome(
