@@ -104,3 +104,31 @@ def test_stop_all_closes_every_session_even_if_one_fails():
     }
     runtime.stop_all()
     assert sorted(closed) == ["a", "b"] and runtime._handles == {}
+
+
+def test_browser_profiles_are_owner_only_and_fail_closed(tmp_path, monkeypatch):
+    import os
+    import subprocess
+
+    import pytest
+
+    from backend.console_agent import secure_profile_directory
+    from backend.settings import settings
+
+    monkeypatch.setattr(settings, "console_browser_profile_dir", str(tmp_path / "profiles"))
+    directory = secure_profile_directory("profile-a")
+    assert directory.is_dir()
+    if os.name == "nt":
+        acl = subprocess.run(["icacls", str(directory)], capture_output=True, text=True).stdout
+        assert "Everyone" not in acl and "BUILTIN\\Users" not in acl
+    else:
+        assert directory.stat().st_mode & 0o077 == 0
+    with pytest.raises(RuntimeError, match="profile_path_invalid"):
+        secure_profile_directory("../escape")
+
+    def refuse(*_args, **_kwargs):
+        raise RuntimeError("acl failed")
+
+    monkeypatch.setattr("backend.builds.signing.secure_signing_path", refuse)
+    with pytest.raises(RuntimeError, match="profile_permissions_unenforceable"):
+        secure_profile_directory("profile-b")

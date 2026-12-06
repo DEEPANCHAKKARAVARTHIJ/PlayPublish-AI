@@ -197,6 +197,20 @@ def test_complete_local_browser_agent_run_with_reapproval_and_redacted_evidence(
         {"action": "select_option", "label": "Free or paid", "option": "Free"},
         {"action": "capture_evidence"},
     ]
+    unbound = {
+        "session_id": session_id,
+        "workflow_type": "application_registration",
+        "mode": "live",
+        "metadata": {
+            "name": "Example Game",
+            "default_language": "en-US",
+            "application_type": "game",
+            "pricing": "free",
+        },
+        "actions": actions,
+    }
+    refused = env.client.post(env.root + "/jobs/preview", headers=env.headers, json=unbound)
+    assert refused.status_code == 422 and "console_developer_id" in refused.json()["detail"]
     preview = env.client.post(
         env.root + "/jobs/preview",
         headers=env.headers,
@@ -204,6 +218,7 @@ def test_complete_local_browser_agent_run_with_reapproval_and_redacted_evidence(
             "session_id": session_id,
             "workflow_type": "application_registration",
             "mode": "live",
+            "console_developer_id": DEVELOPER,
             "metadata": {
                 "name": "Example Game",
                 "default_language": "en-US",
@@ -296,15 +311,24 @@ def test_identity_checks_and_sensitive_capture_refusal_in_real_browser(live_cons
     page = env.runtime.handle(session_id)[2]
     job = SimpleNamespace(
         workflow_type="store_listing",
+        execution_mode="live",
         package_name=PACKAGE,
         account_identity_hash=_email_hash(ACCOUNT),
         console_identity=None,
     )
     page.goto(f"https://play.google.com/console/u/0/developers/{DEVELOPER}/app/4973/app-dashboard")
+    # A live mutation without an identity in the approved plan is refused outright.
+    with pytest.raises(BrowserGateError, match="console_identity_not_approved"):
+        verify_console_identity(page, job, None)
+    job.console_identity = {"developer_id": DEVELOPER, "app_id": "4973", "source": "approved_plan"}
     observed = verify_console_identity(page, job, None)
-    assert observed == {"developer_id": DEVELOPER, "app_id": "4973", "package_name": PACKAGE}
-
-    job.console_identity = observed
+    assert observed == {
+        "developer_id": DEVELOPER, "app_id": "4973", "package_name": PACKAGE, "source": "approved_plan",
+    }
+    # Another app of the same developer is refused even before the package text is checked.
+    page.goto(f"https://play.google.com/console/u/0/developers/{DEVELOPER}/app/5555/app-dashboard")
+    with pytest.raises(BrowserGateError):
+        verify_console_identity(page, job, None)
     page.goto(f"https://play.google.com/console/u/0/developers/{DEVELOPER}/app/5555/app-dashboard")
     with pytest.raises(BrowserGateError, match="package_identity_mismatch"):
         verify_console_identity(page, job, None)

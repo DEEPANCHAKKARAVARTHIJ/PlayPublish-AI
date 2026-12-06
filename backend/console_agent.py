@@ -221,6 +221,10 @@ class JobPreviewRequest(BaseModel):
     metadata: dict = Field(default_factory=dict, max_length=40)
     actions: list[BrowserAction] = Field(min_length=1, max_length=50)
     deadline_seconds: int = Field(default=600, ge=30, le=3600)
+    # The Play Console developer account and app the developer approves this plan for.
+    # Live plans that change anything must name them; every mutation is checked against them.
+    console_developer_id: str | None = Field(default=None, pattern=r"^[0-9]{5,25}$")
+    console_app_id: str | None = Field(default=None, pattern=r"^[0-9]{5,25}$")
 
 
 class BrowserApprovalRequest(BaseModel):
@@ -378,7 +382,10 @@ def _validate_action_shape(action: BrowserAction, index: int) -> dict:
         "find_field": {"action", "label"},
         "fill_text": {"action", "label", "value", "evidence_path"},
         "select_option": {"action", "label", "option"},
-        "upload_artifact": {"action", "label", "artifact_id", "asset_id"},
+        # Exactly one of artifact_id (the manifest AAB) or asset_id (a manifest image).
+        "upload_artifact": (
+            {"action", "label", "artifact_id"} if "artifact_id" in data else {"action", "label", "asset_id"}
+        ),
         "wait_for_state": {"action", "expected_text", "timeout_ms"},
         "capture_evidence": {"action"},
         "request_developer_confirmation": {"action", "message"},
@@ -554,12 +561,14 @@ def _validate_evidence_sources(
                         status_code=409,
                         detail="Console category or tag option must exactly match the approved manifest snapshot",
                     )
-            if action["action"] == "upload_artifact" and action.get("asset_id") not in set(
-                manifest.creative_asset_ids or []
+            if action["action"] == "upload_artifact" and (
+                action.get("artifact_id") != manifest.artifact_id
+                if "artifact_id" in action
+                else action.get("asset_id") not in set(manifest.creative_asset_ids or [])
             ):
                 raise HTTPException(
                     status_code=409,
-                    detail="Uploaded creative asset is not included in the release manifest",
+                    detail="Uploaded artifact or creative asset is not included in the release manifest",
                 )
     if workflow == "compliance":
         report = db.get(ComplianceReport, compliance_id) if compliance_id else None
@@ -642,6 +651,26 @@ def browser_readiness() -> dict:
     }
 
 
+def secure_profile_directory(profile_key: str) -> Path:
+    """Create the profile directory with owner-only access (POSIX 0700, Windows ACL limited
+    to the service account and SYSTEM). A profile holds a live Google session, so the browser
+    is never opened when the restriction cannot be applied."""
+    from backend.builds.signing import secure_signing_path
+
+    root = Path(settings.console_browser_profile_dir).resolve()
+    directory = (root / profile_key).resolve()
+    if not directory.is_relative_to(root) or directory == root:
+        raise RuntimeError("profile_path_invalid")
+    root.mkdir(parents=True, exist_ok=True)
+    directory.mkdir(parents=True, exist_ok=True)
+    try:
+        secure_signing_path(root, directory=True)
+        secure_signing_path(directory, directory=True)
+    except RuntimeError as exc:
+        raise RuntimeError("profile_permissions_unenforceable") from exc
+    return directory
+
+
 class PlaywrightRuntime:
     """Visible persistent profile owner. The profile directory may contain auth state and is never exported."""
 
@@ -665,15 +694,7 @@ class PlaywrightRuntime:
             raise RuntimeError("browser_unavailable")
         from playwright.sync_api import sync_playwright
 
-        root = Path(settings.console_browser_profile_dir).resolve()
-        directory = (root / profile.profile_key).resolve()
-        if not directory.is_relative_to(root):
-            raise RuntimeError("profile_path_invalid")
-        directory.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(directory, 0o700)
-        except OSError:
-            pass
+        directory = secure_profile_directory(profile.profile_key)
         playwright = sync_playwright().start()
         context = None
         try:
@@ -963,10 +984,19 @@ def verify_console_identity(page, job: BrowserJob, session: BrowserSession) -> d
             raise BrowserGateError("package_identity_mismatch")
         observed["package_name"] = job.package_name
     pinned = job.console_identity or {}
+    if job.execution_mode == "live" and not pinned.get("developer_id"):
+        # Live mutations are only ever checked against the identity in the approved plan.
+        raise BrowserGateError("console_identity_not_approved")
     for key in ("developer_id", "app_id"):
         if pinned.get(key) and observed[key] != pinned[key]:
             raise BrowserGateError("console_identity_changed")
-    return observed
+    if (
+        job.execution_mode == "live"
+        and job.workflow_type != "application_registration"
+        and observed["app_id"] != pinned.get("app_id")
+    ):
+        raise BrowserGateError("console_identity_changed")
+    return {**observed, "source": pinned.get("source", "first_observation")}
 
 
 PAUSED_JOB_STATES = ("awaiting_confirmation", "awaiting_manual_intervention", "awaiting_reapproval")
@@ -1754,15 +1784,17 @@ def _artifact_for_action(factory: sessionmaker, job: BrowserJob, action: dict) -
             or asset.sha256 != asset.approved_sha256
         ):
             raise RuntimeError("asset_not_in_manifest")
-        from backend.settings import settings as app_settings
+        from fastapi import HTTPException as _HTTPException
 
-        path = (Path(app_settings.creative_asset_dir).resolve() / asset.relative_path).resolve()
-        if (
-            not path.is_relative_to(Path(app_settings.creative_asset_dir).resolve())
-            or not path.is_file()
-        ):
-            raise RuntimeError("asset_path_invalid")
-        if hashlib.sha256(path.read_bytes()).hexdigest() != asset.sha256:
+        from backend.api.routes import _asset_path
+        from backend.builds.artifacts import sha256_file
+
+        try:
+            # Same containment and symlink rules as asset downloads.
+            path = _asset_path(asset)
+        except (_HTTPException, RuntimeError) as exc:
+            raise RuntimeError("asset_path_invalid") from exc
+        if not path.is_file() or sha256_file(path) != asset.sha256:
             raise RuntimeError("asset_changed")
         return path
 
@@ -2235,10 +2267,36 @@ def preview_browser_job(
         raise HTTPException(
             status_code=422, detail="Listing assistance requires the approved release manifest"
         )
+    mutating = any(item["action"] in MUTATING_BROWSER_ACTIONS for item in actions)
+    expected_identity = None
+    if (
+        payload.mode == "live"
+        and mutating
+        and (
+            not payload.console_developer_id
+            or (payload.workflow_type != "application_registration" and not payload.console_app_id)
+        )
+    ):
+            raise HTTPException(
+                status_code=422,
+                detail="Live plans that change Play Console must name the approved developer "
+                "account ID and app ID (console_developer_id, console_app_id)",
+            )
+    if payload.console_developer_id or payload.console_app_id:
+        if payload.workflow_type == "application_registration" and payload.console_app_id:
+            raise HTTPException(
+                status_code=422, detail="Application registration cannot target an existing app"
+            )
+        expected_identity = {
+            "developer_id": payload.console_developer_id,
+            "app_id": payload.console_app_id,
+            "source": "approved_plan",
+        }
     fingerprint = _hash(
         {
             "session_id": session.id,
             "package_name": session.package_name,
+            "console_identity": expected_identity,
             "workflow_type": payload.workflow_type,
             "mode": payload.mode,
             "manifest_id": manifest.id if manifest else None,
@@ -2263,6 +2321,7 @@ def preview_browser_job(
         action_plan=actions,
         workflow_metadata=payload.metadata,
         plan_fingerprint=fingerprint,
+        console_identity=expected_identity,
         state="prepared",
         progress="Prepared for developer review",
         deadline_at=utc_now() + timedelta(seconds=payload.deadline_seconds),
