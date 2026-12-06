@@ -792,6 +792,73 @@ def validate_artifacts(ctx: StepContext) -> StepOutcome:
 # --- Creative Asset Agent ------------------------------------------------------------
 
 
+def _expected_package(ctx: StepContext) -> str | None:
+    if ctx.application.package_name:
+        return ctx.application.package_name
+    analysis = ctx.ref("analyze_android", "analysis_report")
+    report = ctx.db.get(AnalysisReport, analysis.ref_id) if analysis else None
+    return _summary_value(report.summary, "application_id") if report else None
+
+
+def _file_sha256(path: Path) -> str | None:
+    if not path.is_file() or path.is_symlink():
+        return None
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def capture_required(ctx: StepContext) -> bool:
+    return ctx.options.get("gameplay_capture") == "required"
+
+
+def verify_gameplay_capture(ctx: StepContext, *, require_approval: bool) -> str | None:
+    """Required capture evidence: real, unmodified, from the selected APK and release commit."""
+    from backend.api.routes import _asset_path
+    from backend.database.models import CaptureJob
+
+    refs = ctx.refs("capture_gameplay", "gameplay_capture") or []
+    if not refs:
+        return "Required gameplay capture produced no verified screenshot"
+    selected = ctx.db.get(BuildArtifact, ctx.options.get("capture_apk_artifact_id") or "")
+    approved = {
+        ref.ref_id: ref.sha256 for ref in ctx.refs("approve_creative_assets", "approved_asset") or []
+    }
+    for ref in refs:
+        asset = ctx.db.get(AssetVersion, ref.ref_id)
+        if (
+            asset is None
+            or asset.application_id != ctx.application.id
+            or asset.kind != "actual-gameplay-capture"
+            or asset.sha256 != ref.sha256
+        ):
+            return "A gameplay screenshot no longer matches its recorded checksum"
+        try:
+            on_disk = _file_sha256(_asset_path(asset))
+        except HTTPException:
+            on_disk = None
+        if on_disk != asset.sha256:
+            return "A gameplay screenshot file is missing or was modified"
+        job = ctx.db.get(CaptureJob, (asset.provenance or {}).get("capture_id") or "")
+        if job is None or job.application_id != ctx.application.id:
+            return "A gameplay screenshot is not linked to a capture job of this application"
+        if job.source_commit_sha != ctx.run.commit_sha:
+            return "Gameplay screenshots were captured from a different commit"
+        if selected is None or job.artifact_sha256 != selected.sha256:
+            return "Gameplay screenshots were not captured from the selected APK"
+        if require_approval and approved.get(asset.id) != asset.sha256:
+            return "Every required gameplay screenshot must be approved for this release"
+    return None
+
+
+def revalidate_capture(ctx: StepContext) -> str | None:
+    if not capture_required(ctx):
+        return None
+    return verify_gameplay_capture(ctx, require_approval=False)
+
+
 def _capture_missing(ctx: StepContext) -> list[str]:
     """Every capture prerequisite is checked explicitly; nothing is assumed ready."""
     from backend.api.routes import detect_adb_devices
@@ -817,6 +884,10 @@ def _capture_missing(ctx: StepContext) -> list[str]:
         missing.append("The selected APK was not built from the release commit")
     elif not (artifact.validation or {}).get("application_id"):
         missing.append("The selected APK has no independently validated package identity")
+    elif (artifact.validation or {}).get("application_id") != _expected_package(ctx):
+        missing.append(
+            "The selected APK package does not match the analyzed application package"
+        )
     serial = options.get("capture_device_serial")
     if not serial:
         missing.append("Select an online emulator or device (capture_device_serial)")
@@ -862,7 +933,20 @@ def capture_gameplay(ctx: StepContext) -> StepOutcome:
                 if (asset.provenance or {}).get("capture_id") == job.id
             ]
             if not captures:
-                return waiting_input("The capture finished without any verified gameplay screenshot")
+                return StepOutcome(
+                    "failed",
+                    error_code="capture_empty",
+                    error_message="The capture finished without any gameplay screenshot",
+                )
+            selected = ctx.db.get(BuildArtifact, ctx.options.get("capture_apk_artifact_id") or "")
+            if job.source_commit_sha != ctx.run.commit_sha or (
+                selected is None or job.artifact_sha256 != selected.sha256
+            ):
+                return StepOutcome(
+                    "failed",
+                    error_code="capture_binding",
+                    error_message="Capture was not made from the selected APK of the release commit",
+                )
             return StepOutcome(
                 "completed",
                 summary={"capture_job_id": job.id, "gameplay_screenshots": len(captures)},
@@ -1432,6 +1516,10 @@ def qa_review(ctx: StepContext) -> StepOutcome:
         reason = revalidate(ctx)
         if reason:
             add("error", f"{name}_stale", reason)
+    if capture_required(ctx):
+        problem = verify_gameplay_capture(ctx, require_approval=True)
+        if problem:
+            add("error", "gameplay_capture", problem)
     compliance_ref = ctx.ref("confirm_compliance", "approved_compliance")
     compliance = ctx.db.get(ComplianceReport, compliance_ref.ref_id) if compliance_ref else None
     if (
@@ -1787,6 +1875,7 @@ HANDLERS: dict[str, Callable[[StepContext], StepOutcome]] = {
 REVALIDATORS: dict[str, Callable[[StepContext], str | None]] = {
     "approve_listing": revalidate_listing,
     "approve_creative_assets": revalidate_assets,
+    "capture_gameplay": revalidate_capture,
     "confirm_compliance": revalidate_compliance,
     "developer_release_approval": revalidate_release_approval,
 }

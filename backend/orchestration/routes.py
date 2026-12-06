@@ -502,6 +502,11 @@ def retry_step(
     step.state, step.error_code, step.error_message = "queued", None, None
     step.next_attempt_at = None
     step.max_attempts = max(step.max_attempts, step.attempt_count + 1)
+    if step.external_kind and step.external_id:
+        # Keep the failed job visible in the run history, then start a fresh service job:
+        # re-reading the terminal job would fail the retry immediately.
+        OrchestrationEngine._record_job_ref(db, run, step, step.external_kind, step.external_id)
+        step.external_kind = step.external_id = None
     if run.state == "failed":
         run.state, run.completed_at = "running", None
     OrchestrationEngine._event(db, run.id, step.id, "manual_retry", f"{step.name} retry requested by {user}")
