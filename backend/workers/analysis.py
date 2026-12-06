@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import threading
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
@@ -21,6 +22,9 @@ from backend.integrations.github import GitHubClient, GitHubError, configured_cl
 from backend.settings import settings
 
 LEASE_SECONDS = 60
+# A job whose worker died this many times is failed instead of being reclaimed forever.
+MAX_CLAIMS = 3
+logger = logging.getLogger(__name__)
 
 
 def _expired(value: datetime | None, now: datetime) -> bool:
@@ -59,15 +63,18 @@ def _start_heartbeat(factory: sessionmaker, job_id: str, worker_id: str) -> thre
     def run() -> None:
         while not stop.wait(15):
             now = datetime.now(UTC)
-            with factory() as db:
-                job = db.get(AnalysisJob, job_id)
-                if not job or job.worker_id != worker_id or job.status != "running":
-                    return
-                if _expired(job.deadline_at, now):
-                    job.cancel_requested = True
-                job.heartbeat_at = now
-                job.lease_expires_at = now + timedelta(seconds=LEASE_SECONDS)
-                db.commit()
+            try:
+                with factory() as db:
+                    job = db.get(AnalysisJob, job_id)
+                    if not job or job.worker_id != worker_id or job.status != "running":
+                        return
+                    if _expired(job.deadline_at, now):
+                        job.cancel_requested = True
+                    job.heartbeat_at = now
+                    job.lease_expires_at = now + timedelta(seconds=LEASE_SECONDS)
+                    db.commit()
+            except Exception:
+                logger.warning("Analysis heartbeat failed; retrying", exc_info=True)
 
     threading.Thread(target=run, name=f"analysis-heartbeat-{job_id[:8]}", daemon=True).start()
     return stop
@@ -97,14 +104,25 @@ def process_queued_job(
         if not job:
             return False
         job_id = job.id
-        if _expired(job.deadline_at, now):
+        reclaim = job.status == "running"
+        if _expired(job.deadline_at, now) or (reclaim and job.attempt_count >= MAX_CLAIMS):
             job.status = "failed"
-            job.error = "Analysis exceeded its execution deadline."
-            job.progress = "Analysis deadline exceeded"
+            job.error = (
+                "Analysis exceeded its execution deadline."
+                if _expired(job.deadline_at, now)
+                else "Analysis worker stopped repeatedly; the job was not retried again."
+            )
+            job.progress = "Analysis stopped"
             job.worker_id = None
             job.lease_expires_at = None
             db.commit()
             return True
+        # A reclaimed job keeps its original deadline; restarts never extend it.
+        deadline = (
+            job.deadline_at
+            if reclaim and job.deadline_at
+            else now + timedelta(seconds=settings.analysis_timeout_seconds)
+        )
         changed = db.execute(
             update(AnalysisJob)
             .where(
@@ -124,7 +142,7 @@ def process_queued_job(
                 worker_id=worker_id,
                 heartbeat_at=now,
                 lease_expires_at=now + timedelta(seconds=LEASE_SECONDS),
-                deadline_at=now + timedelta(seconds=settings.analysis_timeout_seconds),
+                deadline_at=deadline,
                 updated_at=now,
             )
         )
@@ -152,6 +170,10 @@ def process_queued_job(
             )
             report = analyze_android(contents)
             db.refresh(job)
+            if job.worker_id != worker_id or job.status != "running":
+                # Lease lost to another worker: its result is authoritative, discard ours.
+                db.rollback()
+                return True
             if job.cancel_requested:
                 job.status = "cancelled"
                 job.progress = "Analysis cancelled"
@@ -170,19 +192,30 @@ def process_queued_job(
             db.commit()
     except Exception as exc:  # noqa: BLE001
         with factory() as db:
-            job = db.get(AnalysisJob, job_id)
-            if job:
-                job.status = "failed"
-                job.progress = "Analysis failed"
-                job.error = (
-                    str(exc)[:500]
-                    if isinstance(exc, GitHubError)
-                    else "Analysis could not complete; retry after checking repository access and limits."
+            # Fenced: only the worker that still owns the running job may fail it.
+            db.execute(
+                update(AnalysisJob)
+                .where(
+                    AnalysisJob.id == job_id,
+                    AnalysisJob.worker_id == worker_id,
+                    AnalysisJob.status == "running",
                 )
-                job.worker_id = None
-                job.lease_expires_at = None
-                job.updated_at = datetime.now(UTC)
-                db.commit()
+                .values(
+                    status="failed",
+                    progress="Analysis failed",
+                    error=(
+                        str(exc)[:500]
+                        if isinstance(exc, GitHubError)
+                        else "Analysis could not complete; retry after checking repository "
+                        "access and limits."
+                    ),
+                    worker_id=None,
+                    lease_expires_at=None,
+                    updated_at=datetime.now(UTC),
+                )
+                .execution_options(synchronize_session=False)
+            )
+            db.commit()
     finally:
         heartbeat_stop.set()
     return True
@@ -216,8 +249,12 @@ class AnalysisWorker:
 
     def _run(self) -> None:
         while not self.stopped.is_set():
-            if not process_queued_job(self.factory):
-                self.stopped.wait(0.5)
+            try:
+                if not process_queued_job(self.factory, worker_id=self.worker_id):
+                    self.stopped.wait(0.5)
+            except Exception:
+                logger.exception("Analysis worker iteration failed; continuing")
+                self.stopped.wait(2)
 
     def stop(self) -> None:
         self.stopped.set()

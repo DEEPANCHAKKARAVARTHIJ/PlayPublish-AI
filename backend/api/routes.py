@@ -547,7 +547,12 @@ def run_screenshot_capture(application_id: str, payload: dict,
                 adb_run("shell", "monkey", "-p", expected_package, "1", timeout=15)
             elif kind == "wait":
                 import time
-                time.sleep(action["seconds"])
+
+                # Waits stay cancellable and never outlive the capture deadline.
+                finish = time.monotonic() + float(action["seconds"])
+                while time.monotonic() < finish:
+                    check_cancelled()
+                    time.sleep(min(0.5, max(0.0, finish - time.monotonic())))
             elif kind == "tap":
                 size = adb_run("shell", "wm", "size").strip().split(":")[-1].strip()
                 width, height = (int(part) for part in size.split("x", 1))
@@ -588,6 +593,12 @@ def run_screenshot_capture(application_id: str, payload: dict,
                 captured_assets.append(asset)
             if kind not in {"wait", "verify_screen"}:
                 adb_run("shell", "pidof", expected_package, timeout=5)
+        db.refresh(capture)
+        owner = payload.get("_capture_worker_id")
+        if capture.status != "running" or (owner and capture.worker_id != owner):
+            # The lease was lost (for example recovered by another process): never
+            # overwrite the state that process recorded.
+            raise RuntimeError("Capture lease was lost before completion")
         capture.status = "completed"
         db.commit()
     except Exception as exc:
