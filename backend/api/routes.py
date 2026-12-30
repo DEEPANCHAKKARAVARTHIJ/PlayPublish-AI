@@ -3,7 +3,6 @@ import json
 import os
 import re
 import secrets
-import shutil
 import subprocess
 import tempfile
 import zipfile
@@ -251,7 +250,9 @@ CAPTURE_WORKER_TOKEN = secrets.token_hex(32)
 
 
 def detect_adb_devices() -> dict:
-    adb = shutil.which("adb")
+    from backend.builds.environment import sdk_tool
+
+    adb = sdk_tool("adb", "platform-tools")
     if not adb:
         return {"available": False, "adb_path": None, "devices": [], "message": "Android SDK Platform Tools / ADB not detected"}
     try:

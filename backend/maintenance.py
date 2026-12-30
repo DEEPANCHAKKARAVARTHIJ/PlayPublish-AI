@@ -165,7 +165,11 @@ def integrity(database_url: str) -> dict:
     engine = create_engine(database_url)
     try:
         with engine.connect() as connection:
-            current = connection.execute(text("SELECT version_num FROM alembic_version")).scalar()
+            if "alembic_version" in inspect(connection).get_table_names():
+                current = connection.execute(text("SELECT version_num FROM alembic_version")).scalar()
+            else:
+                # A pre-migration (Phase 1) database: report it instead of failing.
+                current = None
             if engine.dialect.name == "sqlite":
                 check = connection.execute(text("PRAGMA integrity_check")).scalar()
                 foreign = connection.execute(text("PRAGMA foreign_key_check")).fetchall()

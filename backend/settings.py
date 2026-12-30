@@ -88,6 +88,13 @@ class Settings(BaseSettings):
         pattern=r"^(none|restricted:[A-Za-z0-9_.-]{1,60})$",
         validation_alias="BUILD_WORKER_NETWORK",
     )
+    # Allow-listing HTTP(S) egress proxy reachable on the restricted build network, used only
+    # by the dependency warm-up pass (the real build always runs Gradle offline).
+    build_worker_proxy: str | None = Field(
+        default=None,
+        pattern=r"^http://[a-z0-9][a-z0-9.-]{0,120}:[0-9]{2,5}$",
+        validation_alias="BUILD_WORKER_PROXY",
+    )
     build_validator_image: str | None = Field(
         default=None, validation_alias="BUILD_VALIDATOR_IMAGE"
     )

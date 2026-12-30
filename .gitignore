@@ -45,3 +45,6 @@ frontend/dist/
 *.tsbuildinfo
 .idea/
 .vscode/
+
+# Local database backups (may contain application data)
+backups/
